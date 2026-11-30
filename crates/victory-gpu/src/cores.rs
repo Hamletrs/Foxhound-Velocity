@@ -38,6 +38,50 @@ fn fast_of(sets: &[(u32, u8)]) -> Vec<u32> {
     if fast.len() == sets.len() { Vec::new() } else { fast }
 }
 
+/// The sets below the fastest class (efficiency cores on hybrid CPUs such as
+/// Intel Raptor Lake), empty on homogeneous processors.
+fn slow_of(sets: &[(u32, u8)]) -> Vec<u32> {
+    let best = sets.iter().map(|c| c.1).max().unwrap_or(0);
+    sets.iter().filter(|c| c.1 < best).map(|c| c.0).collect()
+}
+
+/// Number of efficiency-core logical processors on a hybrid CPU (0 when all
+/// cores belong to the same efficiency class).
+pub(crate) fn slow_core_count() -> usize {
+    slow_sets().0.len()
+}
+
+fn slow_sets() -> &'static (Vec<u32>, usize) {
+    static SLOW: std::sync::OnceLock<(Vec<u32>, usize)> = std::sync::OnceLock::new();
+    SLOW.get_or_init(|| {
+        let sets = cpu_sets();
+        (slow_of(&sets), sets.len())
+    })
+}
+
+/// Asks the system to keep a background worker (e.g. speculative pipeline
+/// compilation) on efficiency cores on hybrid CPUs (`VICTORY_SLOW_CORES=0`:
+/// off), leaving performance cores and their private L1/L2 caches free for the
+/// title and the frame submission path.
+pub(crate) fn keep_on_slow_cores(what: &str) {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_SLOW_CORES").is_none_or(|v| v != "0")) {
+        return;
+    }
+    let (slow, of) = slow_sets();
+    if slow.is_empty() {
+        return;
+    }
+    // SAFETY: our own thread and a list of the system's own set ids.
+    let ok = unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), slow.as_ptr(), slow.len() as u32) };
+    if ok == 0 {
+        tracing::warn!(what, error = %std::io::Error::last_os_error(), "the background thread could not be kept on the efficiency cores");
+    } else {
+        tracing::info!(what, slow = slow.len(), of, "the background thread is kept on the efficiency cores (VICTORY_SLOW_CORES=0: not)");
+    }
+}
+
 /// `VICTORY_FAST_CORES`: 0: no thread asks; 1: the threads a frame waits for
 /// one by one; 2 (the default): the threads they share their work with too;
 /// 3: those that work beside the rest as well (lists translated, descriptors
@@ -120,7 +164,11 @@ mod tests {
         assert_eq!(fast_of(&[(256, 1), (257, 1), (258, 0)]), [256, 257]);
         assert!(fast_of(&[(256, 0), (257, 0)]).is_empty());
         assert!(fast_of(&[]).is_empty());
+        assert_eq!(slow_of(&[(256, 1), (257, 1), (258, 0)]), [258]);
+        assert!(slow_of(&[(256, 0), (257, 0)]).is_empty());
+        assert!(slow_of(&[]).is_empty());
         assert!(!cpu_sets().is_empty());
         std::thread::spawn(|| keep_on_fast_cores("test")).join().unwrap();
+        std::thread::spawn(|| keep_on_slow_cores("test-slow")).join().unwrap();
     }
 }

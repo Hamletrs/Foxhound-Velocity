@@ -445,19 +445,27 @@ impl Queue {
         Some(prev == NOT_QUEUED)
     }
 
+    #[cfg(test)]
     fn pop(&mut self, screens_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
+        self.pop_admitted(screens_only, slow_limit, true)
+    }
+
+    fn pop_admitted(&mut self, screens_only: bool, slow_limit: usize, allow_early: bool) -> Option<Arc<Pending>> {
         // An early entry can have been promoted and claimed already.
         let unclaimed = |list: &mut VecDeque<Arc<Pending>>| {
             std::iter::from_fn(|| list.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY)
         };
         let mut p = self.screen.pop_front();
         if p.is_none() && !screens_only {
-            p = self.requested.pop_front().or_else(|| unclaimed(&mut self.early));
-            if p.is_none() && self.slow_now < slow_limit {
-                p = unclaimed(&mut self.slow);
-                if let Some(p) = &p {
-                    p.was_slow.store(true, Ordering::Relaxed);
-                    self.slow_now += 1;
+            p = self.requested.pop_front();
+            if p.is_none() && allow_early {
+                p = unclaimed(&mut self.early);
+                if p.is_none() && self.slow_now < slow_limit {
+                    p = unclaimed(&mut self.slow);
+                    if let Some(p) = &p {
+                        p.was_slow.store(true, Ordering::Relaxed);
+                        self.slow_now += 1;
+                    }
                 }
             }
         }
@@ -499,10 +507,23 @@ const SCREEN_WORKERS: usize = 2;
 fn next(screens_only: bool) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop(screens_only, slow_limit()) {
+        // Pause speculative background compilation when OS commit headroom is
+        // critical so concurrent LLVM/driver shader compiles cannot trigger
+        // `LLVM ERROR: out of memory` while still serving draw-requested and
+        // screen pipelines immediately.
+        let allow_early = !crate::residency::critical_commit();
+        let limit = if crate::residency::pressured() { slow_limit().min(1) } else { slow_limit() };
+        if let Some(p) = queue.pop_admitted(screens_only, limit, allow_early) {
             return p;
         }
-        queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+        if !allow_early && !screens_only && (!queue.early.is_empty() || !queue.slow.is_empty()) {
+            let (guard, _) = AVAILABLE
+                .wait_timeout(queue, Duration::from_millis(250))
+                .unwrap_or_else(|e| e.into_inner());
+            queue = guard;
+        } else {
+            queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+        }
     }
 }
 
@@ -521,17 +542,30 @@ fn worker_count_for(asked: Option<usize>, processors: usize, limited_ram: bool) 
     }
 }
 
+/// On hybrid CPUs with <= 32 GiB RAM (e.g. 6P+4E laptops), match background
+/// pipeline workers to the efficiency cores (capped at 4) so concurrent LLVM
+/// shader compilations stay off the performance cores and do not exhaust host
+/// commit memory.
+fn worker_count_hybrid(asked: Option<usize>, processors: usize, limited_ram: bool, slow_cores: usize) -> usize {
+    match asked {
+        Some(n) => n.clamp(1, 64),
+        None if limited_ram && slow_cores >= 2 => slow_cores.clamp(2, 4),
+        None => worker_count_for(None, processors, limited_ram),
+    }
+}
+
 /// Starts the workers ([`worker_count`]) on first use.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
         let mut running = false;
-        let workers = worker_count_for(
+        let workers = worker_count_hybrid(
             std::env::var("VICTORY_PIPELINE_WORKERS")
                 .ok()
                 .and_then(|v| v.trim().parse().ok()),
             std::thread::available_parallelism().map_or(2, |n| n.get()),
             crate::residency::limited_host_ram(),
+            crate::cores::slow_core_count(),
         );
         tracing::info!(workers, "pipeline workers");
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
@@ -540,6 +574,12 @@ fn workers() -> bool {
             let spawned = std::thread::Builder::new()
                 .name(format!("victory-pipelines-{i}"))
                 .spawn(move || {
+                    // Keep speculative background compilers on efficiency cores
+                    // on hybrid CPUs so they do not contend with P-core frame
+                    // threads.
+                    if !screens_only {
+                        crate::cores::keep_on_slow_cores("victory-pipelines");
+                    }
                     // Below the title's own threads (loading, recording),
                     // and the streaming one, which is below normal itself
                     // (`VICTORY_PIPELINE_LOWEST=0`: level with it, as before).
@@ -608,6 +648,35 @@ mod tests {
         assert_eq!(worker_count_for(None, 16, true), 8);
         assert_eq!(worker_count_for(None, 24, true), 8);
         assert_eq!(worker_count_for(Some(12), 8, true), 12);
+        // Hybrid 6P+4E / 32 GiB laptop: cap speculative workers to the 4 E-cores.
+        assert_eq!(worker_count_hybrid(None, 16, true, 4), 4);
+        assert_eq!(worker_count_hybrid(None, 24, true, 8), 4);
+        assert_eq!(worker_count_hybrid(None, 16, false, 4), 10);
+        assert_eq!(worker_count_hybrid(None, 16, true, 0), 8);
+        assert_eq!(worker_count_hybrid(Some(6), 16, true, 4), 6);
+    }
+
+    #[test]
+    fn critical_commit_pauses_early_but_serves_requested_and_screen_pipelines() {
+        let new = |screen| {
+            let mut p = Pending::new(Vec::new(), None);
+            p.screen = screen;
+            Arc::new(p)
+        };
+        let (early, slow, requested, screen) = (new(false), new(false), new(false), new(true));
+        let mut queue = Queue::new();
+        assert_eq!(queue.push_as(&early, EARLY, false), Some(true));
+        assert_eq!(queue.push_as(&slow, EARLY, true), Some(true));
+        assert_eq!(queue.push_as(&requested, REQUESTED, false), Some(true));
+        assert_eq!(queue.push_as(&screen, REQUESTED, false), Some(true));
+
+        assert!(Arc::ptr_eq(&queue.pop_admitted(false, 1, false).unwrap(), &screen));
+        assert!(Arc::ptr_eq(&queue.pop_admitted(false, 1, false).unwrap(), &requested));
+        // Under critical commit pressure, speculative early/slow pipelines wait.
+        assert!(queue.pop_admitted(false, 1, false).is_none());
+        // Once commit headroom recovers, they resume.
+        assert!(Arc::ptr_eq(&queue.pop_admitted(false, 1, true).unwrap(), &early));
+        assert!(Arc::ptr_eq(&queue.pop_admitted(false, 1, true).unwrap(), &slow));
     }
 
     /// A first use queues the pipeline and, within the budget, gets the
