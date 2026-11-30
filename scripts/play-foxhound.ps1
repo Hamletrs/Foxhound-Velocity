@@ -19,7 +19,7 @@
 # %LOCALAPPDATA%\victory\logs. Every VICTORY_... switch is described in a comment where the code reads it.
 param(
     [Parameter(Mandatory)][string]$Exe,
-    [ValidateSet('diag', 'release')][string]$Build = 'release',
+    [ValidateSet('diag', 'release', 'dist')][string]$Build = 'release',
     [switch]$SeriesS,
     # 1440: output and scene 2560x1440 (Series X, the image is patched); 1080to1440: scene 1920x1080 upscaled by
     # the title; 4k: the stock Series X output (3840x2160).
@@ -32,6 +32,9 @@ param(
     [ValidateRange(1, 1000)][int]$Fps = 0,
     [switch]$PrepareOnly,
     [switch]$NoPrepare,
+    # Archive the run's settings and log together. Diag also captures a short timeline.
+    [ValidatePattern('^[a-zA-Z0-9_-]{1,48}$')][string]$BenchmarkName,
+    [ValidateRange(0, 86400)][int]$TraceAfterSeconds = 90,
     [hashtable]$More = @{}
 )
 $repo = Split-Path $PSScriptRoot -Parent
@@ -91,6 +94,7 @@ foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 $console = if ($SeriesS) { 'series-s' } else { 'series-x' }
 
 $victory = Join-Path $repo "target\$Build\victory.exe"
+if ($Build -eq 'dist') { $victory = Join-Path $repo 'target\dist\dist\victory.exe' }
 if (-not (Test-Path $victory)) { Write-Host "No $victory. Build it first (README)."; return }
 if (-not (Test-Path -LiteralPath $Exe)) { Write-Host "No $Exe."; return }
 # A folder in place of the executable: the one .exe in it (of several, the one whose name begins with 'game').
@@ -129,9 +133,43 @@ if (-not $NoPrepare) {
 }
 if ($PrepareOnly) { return }
 $log = Join-Path $logs ('foxhound-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date))
+if ($BenchmarkName) {
+    $runDir = Join-Path $logs ('{0}-{1:yyyyMMdd-HHmmss}-{2}' -f $BenchmarkName, (Get-Date), [guid]::NewGuid().ToString('N').Substring(0,8))
+    New-Item -ItemType Directory -Path $runDir -ErrorAction Stop | Out-Null
+    $log = Join-Path $runDir 'run.log'
+    if ($Build -eq 'diag') {
+        $trace = Join-Path $runDir 'timeline.json'
+        # The diagnostics build has timestamp pairs for 1024 submissions per timeline.
+        $env:VICTORY_TIMELINE = "$TraceAfterSeconds,12,$trace"
+    }
+    $effective = [ordered]@{}
+    Get-ChildItem Env:VICTORY_* | Sort-Object Name | ForEach-Object { $effective[$_.Name] = $_.Value }
+    try {
+        $adapters = @(Get-CimInstance Win32_VideoController -ErrorAction Stop | Select-Object Name, DriverVersion)
+    } catch {
+        $adapters = @()
+        Write-Warning 'Windows could not provide adapter details. Record the GPU and driver with the run.'
+    }
+    [ordered]@{
+        revision = (git -C $repo rev-parse HEAD)
+        binarySha256 = (Get-FileHash -LiteralPath $victory).Hash
+        titleSha256 = (Get-FileHash -LiteralPath $Exe).Hash
+        build = $Build
+        console = $console
+        resolution = $Res
+        gpu = $adapters
+        environment = $effective
+    } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $runDir 'settings.json') -Encoding UTF8
+}
 $writer = [IO.StreamWriter]::new($log, $false, [Text.UTF8Encoding]::new($false)); $writer.AutoFlush = $true
 $writer.WriteLine("# console=$console build=$Build switches: " + (($settings.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '))
 Write-Host "Log: $log"
 Push-Location $repo   # victory.toml is read from here
 try { & $victory run $Exe --console $console --execute 2>&1 | ForEach-Object { $line = "$_"; $writer.WriteLine($line); $line } }
 finally { Pop-Location; $writer.Dispose() }
+if ($BenchmarkName) {
+    if ($LASTEXITCODE -ne 0) { throw "Game process exited with $LASTEXITCODE. See $log" }
+    if ($Build -eq 'diag' -and -not (Test-Path -LiteralPath $trace -PathType Leaf)) {
+        throw "Timeline missing. Keep the scene running through the capture window. See $log"
+    }
+}
