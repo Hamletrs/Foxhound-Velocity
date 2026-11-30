@@ -137,6 +137,8 @@ if ($BenchmarkName) {
     $runDir = Join-Path $logs ('{0}-{1:yyyyMMdd-HHmmss}-{2}' -f $BenchmarkName, (Get-Date), [guid]::NewGuid().ToString('N').Substring(0,8))
     New-Item -ItemType Directory -Path $runDir -ErrorAction Stop | Out-Null
     $log = Join-Path $runDir 'run.log'
+    # The parent shell may set RUST_LOG=warn. The frame and copy counters log at info.
+    $env:VICTORY_LOG = 'info'
     if ($Build -eq 'diag') {
         $trace = Join-Path $runDir 'timeline.json'
         # The diagnostics build has timestamp pairs for 1024 submissions per timeline.
