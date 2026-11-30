@@ -1992,7 +1992,13 @@ pub(crate) fn targets_room_kept() -> u64 {
     // room" for the whole run, 37,000 textures without a host copy and black
     // objects in the cutscenes; the profile cards under 12 GB use).
     let most = *MOST.get_or_init(|| {
-        let profile: u64 = if crate::console::current() == crate::console::Console::SeriesS { 1536 } else { 3072 };
+        let dlss_on = std::env::var_os("VICTORY_DLSS").is_some_and(|v| v != "0");
+        let dlss_mode = std::env::var("VICTORY_DLSS_MODE").ok();
+        let profile = targets_reserve_mb(
+            crate::console::current() == crate::console::Console::SeriesS,
+            dlss_on,
+            dlss_mode.as_deref(),
+        );
         std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
@@ -2031,6 +2037,29 @@ fn targets_seen(last: u64, since: u64, targets: u64, now: u64) -> (u64, u64) {
         (targets, since)
     } else {
         (last, since)
+    }
+}
+
+/// Default render-target VRAM reserve in MiB before targets settle.
+///
+/// With DLSS Super Resolution active on Series X, internal render targets are
+/// significantly smaller than native 1440p (e.g. Balanced 1484x835 settles at
+/// ~1,436-1,526 MiB on an 8 GB RTX 4060 Laptop — just under half of 3,072 MiB,
+/// which previously kept ~1.6 GiB permanently locked as phantom reserve).
+#[cfg(any(windows, test))]
+fn targets_reserve_mb(series_s: bool, dlss_on: bool, dlss_mode: Option<&str>) -> u64 {
+    if series_s {
+        return 1536;
+    }
+    if dlss_on {
+        match dlss_mode.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("performance" | "ultraperformance" | "ultra_performance") => 1536,
+            Some("balanced") | None => 2048,
+            Some("quality") => 2560,
+            _ => 3072,
+        }
+    } else {
+        3072
     }
 }
 
@@ -5405,6 +5434,16 @@ float4 lit() : SV_Target { return 1.0; }
         // given up; with 3,072 it was kept for good.
         assert_eq!(targets_kept(1536 * MIB, 1325 * MIB, 20_000, 20_000), 0);
         assert_eq!(targets_kept(most, 1325 * MIB, 600_000, 20_000), 1747 * MIB);
+
+        // Series X + DLSS Balanced/Performance: internal targets settle at
+        // ~1,436-1,526 MB, so the reserve scales down and releases once settled.
+        assert_eq!(targets_reserve_mb(true, true, Some("balanced")), 1536);
+        assert_eq!(targets_reserve_mb(false, false, None), 3072);
+        assert_eq!(targets_reserve_mb(false, true, Some("performance")), 1536);
+        assert_eq!(targets_reserve_mb(false, true, Some("balanced")), 2048);
+        assert_eq!(targets_reserve_mb(false, true, Some("quality")), 2560);
+        assert_eq!(targets_reserve_mb(false, true, Some("dlaa")), 3072);
+        assert_eq!(targets_kept(targets_reserve_mb(false, true, Some("balanced")) * MIB, 1450 * MIB, 20_000, 20_000), 0);
     }
 
     /// A placed texture viewed from a later level has a host copy of that
