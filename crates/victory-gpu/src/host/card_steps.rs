@@ -617,18 +617,65 @@ fn elsewhere(does: &[Does], shadow: usize, from: usize, to: usize) -> bool {
     })
 }
 
+/// Sorted index of in-flight writers for `O(log W + K)` overlap queries in
+/// [`holder`] across thousands of fills per submission (replacing an `O(W)`
+/// linear scan per unique fill address).
+struct WriterIndex {
+    sorted: Vec<Writer>,
+    prefix_max_to: Vec<usize>,
+    extra: Vec<Writer>,
+}
+
+impl WriterIndex {
+    fn new(mut writers: Vec<Writer>) -> Self {
+        writers.sort_unstable_by_key(|w| w.from);
+        let mut prefix_max_to = Vec::with_capacity(writers.len());
+        let mut max_to = 0usize;
+        for w in &writers {
+            max_to = max_to.max(w.to);
+            prefix_max_to.push(max_to);
+        }
+        Self { sorted: writers, prefix_max_to, extra: Vec::new() }
+    }
+
+    fn push(&mut self, writer: Writer) {
+        self.extra.push(writer);
+    }
+
+    fn overlapping<'a, E>(&'a self, from: usize, to: usize, mut f: impl FnMut(&'a Writer) -> Result<(), E>) -> Result<(), E> {
+        let mut i = self.sorted.partition_point(|w| w.from < to);
+        while i > 0 {
+            i -= 1;
+            if self.prefix_max_to[i] <= from {
+                break;
+            }
+            let w = &self.sorted[i];
+            if w.to > from {
+                f(w)?;
+            }
+        }
+        for w in &self.extra {
+            if meet((w.from, w.to), (from, to)) {
+                f(w)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The host copy that holds `[from, to)` on the card once what `writers`
 /// write is there: the one they all write it through, or without any the
 /// one shaders would be given.
-fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'static str> {
+fn holder(writers: &WriterIndex, from: usize, to: usize) -> Result<Arc<Shadow>, &'static str> {
     let mut found: Option<&Arc<Shadow>> = None;
-    for w in writers.iter().filter(|w| meet((w.from, w.to), (from, to))) {
+    writers.overlapping(from, to, |w| {
         match (&w.shadow, found) {
             (None, _) => return Err("a read-back or a value behind a flight is written there"),
             (Some(s), Some(f)) if !Arc::ptr_eq(s, f) => return Err("flights write it through two host copies"),
             (Some(s), _) => found = Some(s),
         }
-    }
+        Ok(())
+    })?;
     let shadow = match found {
         Some(s) => s.clone(),
         None => crate::shadow::find(from as u64, (to - from) as u64).ok_or("no host copy of it")?,
@@ -656,13 +703,21 @@ fn does_and_fills(
     runs: &[&HostList],
     fills: bool,
 ) -> (Vec<Does>, Vec<(usize, usize)>, Vec<Option<FillTo>>) {
-    let mut does = Vec::new();
-    let mut dests = Vec::new();
+    let est = runs.len().saturating_mul(16);
+    let mut does = Vec::with_capacity(est);
+    let mut dests = if fills { Vec::with_capacity(est) } else { Vec::new() };
     // Which step each is. One list's lock at a time: a submission may
     // name a list twice.
-    let mut steps = Vec::new();
+    let mut steps = Vec::with_capacity(est);
     for list in runs {
-        for (i, step) in list.deferred().copies.iter().enumerate() {
+        let deferred = list.deferred();
+        let more = deferred.copies.len();
+        does.reserve(more);
+        steps.reserve(more);
+        if fills {
+            dests.reserve(more);
+        }
+        for (i, step) in deferred.copies.iter().enumerate() {
             does.push(match step {
                 &Step::Copy(dst, src, len) => Does::Copy {
                     dst,
@@ -894,13 +949,23 @@ impl Slots {
     /// the same one, in the steps' order.)
     pub(super) fn write(self) {
         let Slots { ops, between, parts } = self;
+        if ops.is_empty() {
+            return;
+        }
+        if parts <= 1 {
+            crate::descriptor::constant_slots(&between, &ops);
+            return;
+        }
+        // Pre-partition into per-worker buckets so each worker takes
+        // SHADER_HEAPS's read lock and each host heap's batch lock once
+        // instead of per slot (~15,000 lock acquisitions/frame saved).
+        let mut buckets: Vec<Vec<(usize, u32, u64, u32)>> =
+            (0..parts).map(|_| Vec::with_capacity(ops.len() / parts + 16)).collect();
+        for op in ops {
+            buckets[op.1 as usize / 4 % parts].push(op);
+        }
         crate::land::each_view(true, parts, &|part| {
-            for &(heap, index, gpu, len) in &ops {
-                if index as usize / 4 % parts == part {
-                    // (A heap that is gone: nothing can read the slot.)
-                    crate::descriptor::constant_slot(heap, index, &between, gpu, len);
-                }
-            }
+            crate::descriptor::constant_slots(&between, &buckets[part]);
         });
     }
 }
@@ -988,7 +1053,7 @@ impl Host {
             return Ok(None);
         }
         spent.next("steps on the card: what holds their bytes");
-        let mut writers = {
+        let mut writers = WriterIndex::new({
             let line = line();
             let mut all = writers(&line.line);
             all.extend(line.landing.iter().map(|w| Writer {
@@ -996,20 +1061,20 @@ impl Host {
                 ..*w
             }));
             all
-        };
+        });
         let mut ops: Vec<Op> = Vec::with_capacity(chosen.len());
         // The places read (host copy, address, bytes, level), by their number
         // in `read_at`: where in the buffer between their bytes are is laid
         // out once all are known ([`lay_out`]), and `Op::at` holds the number
         // until then.
         let mut places: HashMap<(usize, usize, usize, u32), usize> = HashMap::with_capacity_and_hasher(chosen.len(), Default::default());
-        let mut read_at: Vec<Place> = Vec::new();
+        let mut read_at: Vec<Place> = Vec::with_capacity(chosen.len());
         // The host copy each of `read_at` reads.
-        let mut read_from: Vec<Arc<Shadow>> = Vec::new();
+        let mut read_from: Vec<Arc<Shadow>> = Vec::with_capacity(chosen.len());
         // Some 2,800 fills a frame, of a few hundred places: what holds each
         // is looked for once, as long as no copy is added to the writers.
         let mut held: HashMap<(usize, usize), Arc<Shadow>> = HashMap::with_capacity_and_hasher(chosen.len(), Default::default());
-        let mut room: HashMap<usize, ()> = HashMap::default();
+        let mut room: HashMap<usize, ()> = HashMap::with_capacity_and_hasher(chosen.len().min(512), Default::default());
         for &(i, level) in &chosen {
             let Some(((src, _), (dst, _))) = reads_writes(&does[i]) else {
                 continue;
@@ -1203,9 +1268,12 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         noted(&ops);
         spent.end();
+        let mut steps_set =
+            std::collections::HashSet::with_capacity_and_hasher(chosen.len(), Default::default());
+        steps_set.extend(chosen.iter().map(|&(i, _)| steps[i]));
         Ok(Some(Taken {
             own,
-            steps: chosen.iter().map(|&(i, _)| steps[i]).collect(),
+            steps: steps_set,
             copied,
             slots,
         }))
@@ -1647,7 +1715,7 @@ mod tests {
     /// before it lands.
     #[test]
     fn what_no_host_copy_holds_is_refused() {
-        let writers = [Writer { shadow: None, from: 100, to: 108, copy: false }];
+        let writers = WriterIndex::new(vec![Writer { shadow: None, from: 100, to: 108, copy: false }]);
         assert!(holder(&writers, 104, 120).is_err());
     }
 
@@ -1828,5 +1896,48 @@ mod tests {
         eprintln!("{done} of 48 copies were done on the card, {} submissions waited", DONE[3].load(Ordering::Relaxed));
         eprintln!("settles for title memory under shader writes: {}", LATE_STATS[WHY_STALE].load(Ordering::Relaxed));
         assert!(done >= 20, "only {done} copies were done on the card");
+    }
+
+    #[test]
+    fn writer_index_matches_linear_scan() {
+        let initial = vec![
+            Writer { shadow: None, from: 500, to: 900, copy: false },
+            Writer { shadow: None, from: 100, to: 1200, copy: false },
+            Writer { shadow: None, from: 200, to: 300, copy: false },
+            Writer { shadow: None, from: 2000, to: 2100, copy: false },
+            Writer { shadow: None, from: 300, to: 450, copy: false },
+        ];
+        let extra = Writer { shadow: None, from: 400, to: 600, copy: true };
+        let mut all: Vec<(usize, usize)> = initial.iter().map(|w| (w.from, w.to)).collect();
+        all.push((extra.from, extra.to));
+        let mut index = WriterIndex::new(initial);
+        index.push(extra);
+
+        for (from, to) in [
+            (0, 50),
+            (50, 100),
+            (100, 150),
+            (250, 350),
+            (420, 520),
+            (850, 950),
+            (1150, 1250),
+            (1300, 1999),
+            (2000, 2200),
+            (0, 3000),
+        ] {
+            let mut got = Vec::new();
+            let _: Result<(), ()> = index.overlapping(from, to, |w| {
+                got.push((w.from, w.to));
+                Ok(())
+            });
+            got.sort_unstable();
+            let mut expected: Vec<(usize, usize)> = all
+                .iter()
+                .copied()
+                .filter(|&r| meet(r, (from, to)))
+                .collect();
+            expected.sort_unstable();
+            assert_eq!(got, expected, "range [{from}, {to})");
+        }
     }
 }

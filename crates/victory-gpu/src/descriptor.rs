@@ -1028,28 +1028,9 @@ pub(crate) fn with_view_heap<T>(f: impl FnOnce(&host::HostHeap) -> T) -> Option<
     Some(f(host))
 }
 
-/// A constant-buffer view in slot `index` of the shader heap `heap`, if it
-/// is still registered (a heap that is gone: nothing can read the slot).
-#[cfg(windows)]
-pub(crate) fn constant_slot(
-    heap: usize,
-    index: u32,
-    buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
-    gpu: u64,
-    size: u32,
-) {
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    if heaps.iter().any(|&(_, _, h)| h == heap)
-        // SAFETY: registered heaps are live (removed when dropped).
-        && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
-    {
-        host.constant_at(index, buffer, gpu, size);
-    }
-}
-
-/// Batched [`constant_slot`] for many dynamic slots pointing into the same
-/// `buffer`, taking `SHADER_HEAPS`'s read lock once and caching the host heap
-/// across contiguous runs of the same heap.
+/// Batched constant-buffer view creation for many dynamic slots pointing into
+/// the same `buffer`, taking `SHADER_HEAPS`'s read lock once and caching the
+/// host heap across contiguous runs of the same heap.
 #[cfg(windows)]
 pub(crate) fn constant_slots(
     buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,

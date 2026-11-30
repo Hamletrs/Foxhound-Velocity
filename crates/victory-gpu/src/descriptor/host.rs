@@ -4277,18 +4277,7 @@ impl HostHeap {
     }
 
     /// A constant-buffer view of `size` bytes at `gpu` (inside `buffer`) in
-    /// slot `index`; a replaced resource is retired.
-    pub(crate) fn constant_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) {
-        let Some((host, holds)) = constant_host_and_holds() else { return };
-        // SAFETY: a live buffer that holds the range.
-        let buffer_gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        if let Some(old) = self.write_constant_slot(host, buffer, buffer_gpu, holds.then_some(buffer), (index, gpu, size)) {
-            crate::host::retire_resource(old);
-        }
-    }
-
-    /// As [`HostHeap::constant_at`], deferring any replaced COM resource
-    /// retirement into `batch`.
+    /// slot `index`, deferring any replaced COM resource retirement into `batch`.
     pub(crate) fn constant_at_into(
         &self,
         index: u32,
@@ -4305,9 +4294,10 @@ impl HostHeap {
         }
     }
 
-    /// Batched [`HostHeap::constant_at`] for multiple `(index, gpu, size)` slots
-    /// backed by the same `buffer`: hoists `host()` and `GetGPUVirtualAddress()`
-    /// once and retires replaced COM references in a single batch lock.
+    /// Batched constant-buffer view creation for multiple `(index, gpu, size)`
+    /// slots backed by the same `buffer`: hoists `host()` and
+    /// `GetGPUVirtualAddress()` once and retires replaced COM references in a
+    /// single batch lock.
     pub(crate) fn constant_at_batch(&self, buffer: &ID3D12Resource, slots: &[(u32, u64, u32)]) {
         if slots.is_empty() {
             return;
