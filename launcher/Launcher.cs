@@ -510,6 +510,7 @@ namespace Foxhound
         static readonly string[] Base = {
             "VICTORY_THIN=1", "VICTORY_JOIN_PARTS=8", "VICTORY_RELAY=2", "VICTORY_RELAY_COPY=1", "VICTORY_WIDE_BACK=1",
             "VICTORY_CARD_REHASH_RUNS=1", "VICTORY_JOIN_COPIES=1", "VICTORY_CARD_STEPS=2", "VICTORY_CARD_AWAKE=1",
+            "VICTORY_PLACED_ORDER=1", "VICTORY_PLACED_READS=1",
             "VICTORY_CARD_BUFFERS_MIN_KB=64", "VICTORY_INDIRECT_WINDOW=1", "VICTORY_INDIRECT_BATCH=2", "VICTORY_UPLOAD_AHEAD=1",
             "VICTORY_SHOW_AFTER=1", "VICTORY_MAP_THREADS=1", "VICTORY_WC_NO_BACK=1", "VICTORY_WC_NO_BACK_MIN_KB=1024",
             "VICTORY_SOFT_VIEWS=copies", "VICTORY_TEXTURE_POOL=1", "VICTORY_RIPE_BLOCKS=0", "VICTORY_TEXTURE_NO_WAIT=1",
@@ -539,7 +540,7 @@ namespace Foxhound
             "VICTORY_DLSS", "VICTORY_DLSS_MODE", "VICTORY_FRAMEGEN", "VICTORY_STREAMLINE_DIR", "VICTORY_VRAM_BUDGET_MB",
             "VICTORY_FRAME_INTERVAL_MS", "VICTORY_RECORD", "VICTORY_LOG", "VICTORY_GAME_DIR", "VICTORY_LEVELS_ON_DEMAND", "VICTORY_RIPE_BLOCKS",
             "VICTORY_AMBIENT", "VICTORY_AMBIENT_AIR", "VICTORY_AMBIENT_SPECULAR", "VICTORY_DISPLAY", "VICTORY_LAUNCHER_KEYS", "VICTORY_CONTROLS_FILE",
-            "VICTORY_PLACED_ORDER", "VICTORY_FRAMEGEN_FRAMES", "VICTORY_DATA_DIR", "VICTORY_GAMERTAG", "VICTORY_TEARING", "VICTORY_FSR_FRAMEGEN", "VICTORY_LEAVE_OUT", "VICTORY_HELPER_PRIORITY", "VICTORY_FG_RECT", "VICTORY_FG_BARS_CLEAR",
+            "VICTORY_PLACED_ORDER", "VICTORY_PLACED_READS", "VICTORY_REFLEX", "VICTORY_SLOW_CORES", "VICTORY_CACHE_DIR", "VICTORY_FRAMEGEN_FRAMES", "VICTORY_DATA_DIR", "VICTORY_GAMERTAG", "VICTORY_TEARING", "VICTORY_FSR_FRAMEGEN", "VICTORY_LEAVE_OUT", "VICTORY_HELPER_PRIORITY", "VICTORY_FG_RECT", "VICTORY_FG_BARS_CLEAR",
         };
 
         public static bool SeriesS(Store s) { return s.Get("resolution", "1440") == "1080"; }
@@ -559,11 +560,13 @@ namespace Foxhound
         // Where the layer keeps its caches unless told otherwise (victory-core's default).
         public static readonly string DefaultCacheDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "victory", "cache");
 
-        // The cache folder chosen in the launcher, if it is still there ("": the default).
+        // The cache folder chosen in the launcher (or VICTORY_CACHE_DIR env), if it is still there ("": the default).
         public static string CacheDir(Store s)
         {
             string dir = s.Get("cache_dir", "");
-            return dir.Length > 0 && Directory.Exists(dir) ? dir : "";
+            if (dir.Length > 0 && Directory.Exists(dir)) return dir;
+            string envDir = Environment.GetEnvironmentVariable("VICTORY_CACHE_DIR") ?? "";
+            return envDir.Length > 0 && Directory.Exists(envDir) ? envDir : "";
         }
 
         public static bool DlssUsable(Store s, Card card)
@@ -583,6 +586,7 @@ namespace Foxhound
                 env["VICTORY_DLSS"] = "1";
                 env["VICTORY_DLSS_MODE"] = dlss;
                 env["VICTORY_STREAMLINE_DIR"] = StreamlineDir(s);
+                env["VICTORY_REFLEX"] = "boost";
                 string fg = s.Get("framegen", "0");
                 if (fg == "1" || fg == "3" || fg == "4")
                 {

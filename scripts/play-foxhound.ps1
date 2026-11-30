@@ -35,6 +35,7 @@ param(
     # Archive the run's settings and log together. Diag also captures a short timeline.
     [ValidatePattern('^[a-zA-Z0-9_-]{1,48}$')][string]$BenchmarkName,
     [ValidateRange(0, 86400)][int]$TraceAfterSeconds = 90,
+    [string]$CacheDir,
     [hashtable]$More = @{}
 )
 $repo = Split-Path $PSScriptRoot -Parent
@@ -42,6 +43,7 @@ $settings = @{
     # Submission and copy machinery
     VICTORY_THIN = '1'; VICTORY_JOIN_PARTS = '8'; VICTORY_RELAY = '2'; VICTORY_RELAY_COPY = '1'; VICTORY_WIDE_BACK = '1'
     VICTORY_CARD_REHASH_RUNS = '1'; VICTORY_JOIN_COPIES = '1'; VICTORY_CARD_STEPS = '2'; VICTORY_CARD_AWAKE = '1'
+    VICTORY_PLACED_ORDER = '1'; VICTORY_PLACED_READS = '1'
     VICTORY_CARD_BUFFERS_MIN_KB = '64'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_INDIRECT_BATCH = '2'
     VICTORY_UPLOAD_AHEAD = '1'; VICTORY_SHOW_AFTER = '1'; VICTORY_MAP_THREADS = '1'
     # Shader writes into big write-combined copies stay on the card (-5 ms a frame)
@@ -81,14 +83,19 @@ if (-not $SeriesS) {
     elseif ($Res -eq '1080to1440') { $settings.VICTORY_RENDER_1080P = '1' }
 }
 if ($Dlss -ne 'off') {
-    $sl = if ($env:VICTORY_STREAMLINE_DIR) { $env:VICTORY_STREAMLINE_DIR } else { 'C:\dev\sdk\streamline-sdk-v2.14.16\bin\x64' }
+    $slLocal = Join-Path $env:LOCALAPPDATA 'victory\nvidia-sdk\Streamline\bin\x64'
+    $sl = if ($env:VICTORY_STREAMLINE_DIR) { $env:VICTORY_STREAMLINE_DIR }
+          elseif (Test-Path (Join-Path $slLocal 'sl.interposer.dll')) { $slLocal }
+          else { 'C:\dev\sdk\streamline-sdk-v2.14.16\bin\x64' }
     if (Test-Path (Join-Path $sl 'sl.interposer.dll')) {
         $settings.VICTORY_DLSS = '1'; $settings.VICTORY_DLSS_MODE = $Dlss; $settings.VICTORY_STREAMLINE_DIR = $sl
+        $settings.VICTORY_REFLEX = 'boost'
         if ($FrameGen) { $settings.VICTORY_FRAMEGEN = '1' }
     } else {
         Write-Host "No NVIDIA Streamline in $sl (set VICTORY_STREAMLINE_DIR, see README): running without DLSS."
     }
 }
+if ($CacheDir) { $env:VICTORY_CACHE_DIR = $CacheDir }
 if ($Fps -gt 0) { $settings.VICTORY_FRAME_INTERVAL_US = [string][int][math]::Round(1000000 / $Fps) }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 $console = if ($SeriesS) { 'series-s' } else { 'series-x' }
