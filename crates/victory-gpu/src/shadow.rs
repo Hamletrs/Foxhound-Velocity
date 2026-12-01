@@ -206,7 +206,7 @@ fn default_card_limits_mb(local_vram_budget: Option<u64>) -> (u64, u64) {
     const TWELVE_GIB_MB: u64 = 12 * 1024;
     const TWENTY_GIB_MB: u64 = 20 * 1024;
     if budget_mb <= TWELVE_GIB_MB {
-        (16, (budget_mb * 18 / 100).clamp(512, 2048))
+        (16, (budget_mb * 22 / 100).clamp(512, 2048))
     } else if budget_mb < TWENTY_GIB_MB {
         (4, 2048)
     } else {
@@ -513,14 +513,13 @@ fn window_card_most() -> u64 {
 }
 
 /// The default of [`window_card_most`], in MiB, from the card's budget in
-/// bytes: none when it is not known; 9% of it, at most 1024 MiB, from 8 GiB
-/// on. 1024 on an RTX 4070 SUPER (budget 11,229 MB), with the copies of title
-/// buffers at 2048 ([`default_card_limits_mb`]), moved the reads of the
-/// title's allocator off the bus: the release build's gameplay went from
-/// 3 to 21-25 fps (2026-11-26, log coolfox-20261126-140546).
+/// bytes: none when it is not known or below 6.5 GiB (6 GB class); 15% of it,
+/// at most 1024 MiB, from 6.5 GiB on (covering 8 GB cards whose Windows WDDM
+/// DXGI budget is ~6.7–7.2 GiB as well as 12+ GB cards).
 fn default_window_card_mb(local_vram_budget: Option<u64>) -> u64 {
+    const EIGHT_GB_WDDM_MIN_MB: u64 = 6 * 1024 + 512;
     match local_vram_budget.map(|b| b >> 20) {
-        Some(mb) if mb >= 8 * 1024 => (mb * 9 / 100).min(1024),
+        Some(mb) if mb >= EIGHT_GB_WDDM_MIN_MB => (mb * 15 / 100).min(1024),
         _ => 0,
     }
 }
@@ -6942,12 +6941,13 @@ mod window_tests {
         const GIB: u64 = 1 << 30;
         const MIB: u64 = 1 << 20;
 
-        // Unknown (WARP / query failure): the old baseline. <= 12 GiB: 18% of
+        // Unknown (WARP / query failure): the old baseline. <= 12 GiB: 22% of
         // the budget, 512 to 2048 MiB.
         assert_eq!(default_card_limits_mb(None), (16, 512));
         assert_eq!(default_card_limits_mb(Some(2 * GIB)), (16, 512));
-        assert_eq!(default_card_limits_mb(Some(8 * GIB)), (16, 1474));
-        assert_eq!(default_card_limits_mb(Some(11229 * MIB)), (16, 2021));
+        assert_eq!(default_card_limits_mb(Some(7188 * MIB)), (16, 1581));
+        assert_eq!(default_card_limits_mb(Some(8 * GIB)), (16, 1802));
+        assert_eq!(default_card_limits_mb(Some(11229 * MIB)), (16, 2048));
         assert_eq!(default_card_limits_mb(Some(12 * GIB)), (16, 2048));
 
         // 16 GB tier (> 12 GiB, < 20 GiB), including WDDM budgets around 13.5–15 GiB.
@@ -6974,8 +6974,10 @@ mod window_tests {
         const GIB: u64 = 1 << 30;
         assert_eq!(super::default_window_card_mb(None), 0);
         assert_eq!(super::default_window_card_mb(Some(6 * GIB)), 0);
-        assert_eq!(super::default_window_card_mb(Some(8 * GIB)), 737);
-        assert_eq!(super::default_window_card_mb(Some(11229 << 20)), 1010);
+        assert_eq!(super::default_window_card_mb(Some(6700 << 20)), 1005);
+        assert_eq!(super::default_window_card_mb(Some(7188 << 20)), 1024);
+        assert_eq!(super::default_window_card_mb(Some(8 * GIB)), 1024);
+        assert_eq!(super::default_window_card_mb(Some(11229 << 20)), 1024);
         assert_eq!(super::default_window_card_mb(Some(24 * GIB)), 1024);
     }
 
