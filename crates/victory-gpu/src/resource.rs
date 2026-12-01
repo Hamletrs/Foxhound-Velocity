@@ -668,6 +668,30 @@ pub(crate) fn note_cast(kind: &'static str, own: u32, view: u32) {
     }
 }
 
+/// Whether `VICTORY_RELAXED_ALIAS=1` is enabled: creates `R32_UINT`
+/// UAV/target textures via `ID3D12Device10::CreateCommittedResource3` with
+/// `R9G9B9E5_SHAREDEXP` in their castable format list so placed `R9G9B9E5`
+/// aliases share the same host `ID3D12Resource` with zero `alias copy` passes.
+#[cfg(windows)]
+pub(crate) fn relaxed_alias() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_RELAXED_ALIAS")
+            .ok()
+            .is_some_and(|v| v.trim() == "1")
+    })
+}
+
+/// The PC-mapped DXGI format of title resource `this` (`0` if null).
+#[cfg(windows)]
+pub(crate) fn desc_format(this: This) -> u32 {
+    if this.is_null() {
+        0
+    } else {
+        pc_format(resource(this).desc.format)
+    }
+}
+
 /// Whether the host may view a typed texture in another format of its
 /// family (`CastingFullyTypedFormatSupported`), and in castable formats
 /// named at creation (`RelaxedFormatCastingSupported`).
@@ -1284,6 +1308,9 @@ pub(crate) struct HostTexture {
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
     /// every texture of every draw is asked about).
     flags: u32,
+    /// Created via `ID3D12Device10::CreateCommittedResource3` with
+    /// `R9G9B9E5_SHAREDEXP` in its castable format list (`VICTORY_RELAXED_ALIAS=1`).
+    pub(crate) relaxed_r9g9b9e5: bool,
 }
 
 /// What a host copy was filled with last: the first level of it and the
@@ -1733,6 +1760,50 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     if r.desc.dimension == BUFFER {
         return None;
     }
+    // `VICTORY_RELAXED_ALIAS=1`: a placed `R9G9B9E5_SHAREDEXP` (67) texture
+    // aliasing an `R32_UINT` (42) texture created with relaxed format casting
+    // shares the source's `Arc<HostTexture>` directly (zero alias copy, zero
+    // duplicate texture, unified barrier state). Resolved without holding
+    // `r.host.made` to prevent any lock-order inversion with `source`.
+    if make && relaxed_alias() && pc_format(r.desc.format) == 67 && r.host.placed.load(Relaxed) {
+        {
+            let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            if made.is_some() {
+                let now = crate::host::moment();
+                if r.host.used.load(Relaxed) != now {
+                    r.host.used.store(now, Relaxed);
+                }
+                return made.clone();
+            }
+        }
+        if let Some(source) = alias_of(this)
+            && source != this
+            && let Some((src_copy, _)) = hosted(source, true)
+            && src_copy.relaxed_r9g9b9e5
+        {
+            let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            if made.is_none() {
+                *made = Some((src_copy, None));
+                let shared = RELAXED_ALIASES_SHARED.fetch_add(1, Relaxed) + 1;
+                if shared <= 8 || shared.is_power_of_two() {
+                    tracing::info!(
+                        view = ?this,
+                        texture = ?source,
+                        width = r.desc.width,
+                        height = r.desc.height,
+                        shared,
+                        "relaxed format alias: sharing R32_UINT host texture directly as R9G9B9E5_SHAREDEXP (zero copy)"
+                    );
+                }
+                crate::descriptor::texture_made(this as usize);
+            }
+            let now = crate::host::moment();
+            if r.host.used.load(Relaxed) != now {
+                r.host.used.store(now, Relaxed);
+            }
+            return made.clone();
+        }
+    }
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     if made.is_none() {
         if !make || r.host.refused.load(Relaxed) {
@@ -1793,10 +1864,12 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             }
         }
         MADE_IN_PC.set(false);
+        MADE_RELAXED_R9G9B9E5.set(false);
         let texture = match texture {
             Some(texture) => Some(texture),
             None => host_texture(&r.desc.level_from(base), r.host.state, clear),
         };
+        let relaxed_r9g9b9e5 = MADE_RELAXED_R9G9B9E5.replace(false);
         if MADE_IN_PC.replace(false) {
             IN_PC_LIST.lock().unwrap_or_else(|e| e.into_inner()).push(this as usize);
         }
@@ -1816,11 +1889,18 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 "depth texture with unordered access"
             );
         }
-        let state = crate::host::legal_state(&texture, crate::host::texture_state(r.host.state));
+        let state = if relaxed_r9g9b9e5 {
+            // Created in `D3D12_BARRIER_LAYOUT_COMMON`; prelude transitions to
+            // the list's first needed state.
+            0
+        } else {
+            crate::host::legal_state(&texture, crate::host::texture_state(r.host.state))
+        };
         let mut host = match tiled {
             Some(tiled) => HostTexture::new_tiled(texture, state, tiled),
             None => HostTexture::new(texture, state),
         };
+        host.relaxed_r9g9b9e5 = relaxed_r9g9b9e5;
         host.base = base;
         host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
         if base > 0 {
@@ -2487,7 +2567,8 @@ pub(crate) fn let_go_idle() {
         let gone = {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
             let idle = made.as_ref().is_some_and(|(host, _)| {
-                crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
+                host.filled
+                    && crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
                     && std::sync::Arc::strong_count(host) == 1
                     && crate::host::references(&host.texture) == 1
             });
@@ -2806,6 +2887,7 @@ impl HostTexture {
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
+            relaxed_r9g9b9e5: false,
         }
     }
 
@@ -2831,6 +2913,7 @@ impl HostTexture {
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
+            relaxed_r9g9b9e5: false,
         }
     }
 }
@@ -2939,6 +3022,86 @@ thread_local! {
     /// The last host texture this thread made went into the PC's memory
     /// (set by [`host_texture_as`], taken by [`hosted`]).
     static MADE_IN_PC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The last host texture this thread made was created via
+    /// `ID3D12Device10::CreateCommittedResource3` with `R9G9B9E5_SHAREDEXP`
+    /// in its castable format list (`VICTORY_RELAXED_ALIAS=1`).
+    static MADE_RELAXED_R9G9B9E5: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Number of placed `R9G9B9E5` aliases that directly shared their `R32_UINT`
+/// source's `HostTexture` via `VICTORY_RELAXED_ALIAS=1`.
+#[cfg(windows)]
+static RELAXED_ALIASES_SHARED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Creates an `R32_UINT` texture via `ID3D12Device10::CreateCommittedResource3`
+/// with `R9G9B9E5_SHAREDEXP` in its castable format list (in
+/// `D3D12_BARRIER_LAYOUT_COMMON`), enabling zero-copy SRV aliasing.
+#[cfg(windows)]
+fn create_relaxed_r32_uint(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    heap: &windows::Win32::Graphics::Direct3D12::D3D12_HEAP_PROPERTIES,
+    heap_flags: windows::Win32::Graphics::Direct3D12::D3D12_HEAP_FLAGS,
+    d: &ResourceDesc,
+    clear_value: Option<&[u32; 5]>,
+) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    use windows::core::Interface;
+
+    let device10 = device.cast::<ID3D12Device10>().ok()?;
+    let desc1 = D3D12_RESOURCE_DESC1 {
+        Dimension: D3D12_RESOURCE_DIMENSION(d.dimension as i32),
+        Alignment: 0,
+        Width: d.width,
+        Height: d.height,
+        DepthOrArraySize: d.depth_or_array_size,
+        MipLevels: d.mip_levels,
+        Format: DXGI_FORMAT(d.format as i32),
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: d.sample_count.max(1),
+            Quality: d.sample_quality,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        Flags: D3D12_RESOURCE_FLAGS(d.flags as i32),
+        SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
+    };
+    let castable = [
+        DXGI_FORMAT_R32_UINT,
+        DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+        DXGI_FORMAT_R32_FLOAT,
+        DXGI_FORMAT_R32_SINT,
+    ];
+    let mut texture: Option<ID3D12Resource> = None;
+    // SAFETY: valid device10, valid desc1 and castable slice, out pointer is ours.
+    let res = unsafe {
+        device10.CreateCommittedResource3(
+            heap,
+            heap_flags,
+            &desc1,
+            D3D12_BARRIER_LAYOUT_COMMON,
+            clear_value.map(|v| std::ptr::from_ref(v).cast()),
+            None,
+            Some(&castable),
+            &mut texture,
+        )
+    };
+    match res {
+        Ok(()) => texture,
+        Err(e) => {
+            static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::warn!(
+                    error = %e,
+                    flags = format_args!("{:#x}", d.flags),
+                    dim = d.dimension,
+                    width = d.width,
+                    height = d.height,
+                    "CreateCommittedResource3 relaxed R32_UINT->R9G9B9E5 refused; falling back to copy alias"
+                );
+            }
+            None
+        }
+    }
 }
 
 /// Title textures (by address) whose host copy was made in the PC's memory
@@ -3128,6 +3291,24 @@ fn host_texture_as(
                 &mut texture,
             )
         }
+    } else if relaxed_alias()
+        && casting_support().1
+        && d.format == 42
+        && d.flags & (TARGET | UNORDERED) != 0
+        && d.flags & DEPTH == 0
+        && d.flags & DENY_SHADER_RESOURCE == 0
+        && d.sample_count <= 1
+        && let Some(tex) = create_relaxed_r32_uint(
+            &host.device,
+            &heap,
+            crate::host::not_resident(),
+            &d,
+            clear_value.as_ref(),
+        )
+    {
+        MADE_RELAXED_R9G9B9E5.set(true);
+        texture = Some(tex);
+        Ok(())
     } else {
         // SAFETY: the description has the host layout (checked size, same
         // fields); the out pointer is ours.
@@ -5477,5 +5658,284 @@ float4 lit() : SV_Target { return 1.0; }
         let d = unsafe { more.texture.GetDesc() };
         assert_eq!((more.base, d.Width, d.MipLevels), (0, 256, 9));
         assert!(more.serial != copy.serial && more.grown.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    /// Proves on the real host GPU (RTX 4060 / D3D12 Options12) that
+    /// `create_relaxed_r32_uint` creates an `R32_UINT` texture castable directly
+    /// to `R9G9B9E5_SHAREDEXP` via SRV with zero staging copy: writing packed
+    /// `R9G9B9E5` bits `(1.0, 0.5, 0.25)` through an `R32_UINT` UAV and reading
+    /// through an `R9G9B9E5_SHAREDEXP` SRV decodes exact `[1.0, 0.5, 0.25, 1.0]`.
+    #[cfg(windows)]
+    #[test]
+    fn relaxed_alias_r32_uint_to_r9g9b9e5_zero_copy() {
+        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        use windows::core::{Interface, PCSTR};
+
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        if !casting_support().1 {
+            return;
+        }
+        let device = &host.device;
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        // Verify both UAV-only (0x4) and RTV+UAV (0x5) R32_UINT textures succeed.
+        for flags in [0x4u32, 0x5u32] {
+            let desc = ResourceDesc {
+                dimension: 3, // TEXTURE2D
+                alignment: 0,
+                width: 4,
+                height: 4,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                format: 42, // DXGI_FORMAT_R32_UINT
+                sample_count: 1,
+                sample_quality: 0,
+                layout: 0,
+                flags,
+            };
+            let tex = create_relaxed_r32_uint(device, &heap, D3D12_HEAP_FLAG_NONE, &desc, None)
+                .unwrap_or_else(|| panic!("create_relaxed_r32_uint failed for flags={flags:#x}"));
+            if flags == 0x5 {
+                continue;
+            }
+            // Compile write + read compute shaders and verify exact decoded RGB.
+            let hlsl = b"
+RWTexture2D<uint> out_uav : register(u0);
+Texture2D<float4> in_srv : register(t0);
+RWByteAddressBuffer rb : register(u1);
+[numthreads(1,1,1)]
+void write_cs() {
+    // R9G9B9E5_SHAREDEXP: e=16 (scale 2^(16-15)/512 = 1/256), r=256 (1.0), g=128 (0.5), b=64 (0.25)
+    out_uav[uint2(0,0)] = (16u << 27) | (64u << 18) | (128u << 9) | 256u;
+}
+[numthreads(1,1,1)]
+void read_cs() {
+    float4 c = in_srv.Load(int3(0,0,0));
+    rb.Store4(0, asuint(c));
+}
+\0";
+            let compile = |entry: &[u8]| -> Vec<u8> {
+                let mut blob = None;
+                let mut err = None;
+                // SAFETY: NUL-terminated HLSL and entry point.
+                unsafe {
+                    D3DCompile(
+                        hlsl.as_ptr().cast(),
+                        hlsl.len() - 1,
+                        PCSTR::null(),
+                        None,
+                        None,
+                        PCSTR(entry.as_ptr()),
+                        PCSTR(c"cs_5_1".as_ptr().cast()),
+                        0,
+                        0,
+                        &mut blob,
+                        Some(&mut err),
+                    )
+                }
+                .expect("D3DCompile failed");
+                let blob = blob.unwrap();
+                // SAFETY: blob buffer is valid for its size.
+                unsafe {
+                    std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()).to_vec()
+                }
+            };
+            let write_bc = compile(b"write_cs\0");
+            let read_bc = compile(b"read_cs\0");
+
+            // SAFETY: self-contained D3D12 test objects on live host device.
+            unsafe {
+                let ranges = [
+                    D3D12_DESCRIPTOR_RANGE {
+                        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+                        NumDescriptors: 2,
+                        BaseShaderRegister: 0,
+                        RegisterSpace: 0,
+                        OffsetInDescriptorsFromTableStart: 0,
+                    },
+                    D3D12_DESCRIPTOR_RANGE {
+                        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+                        NumDescriptors: 1,
+                        BaseShaderRegister: 0,
+                        RegisterSpace: 0,
+                        OffsetInDescriptorsFromTableStart: 2,
+                    },
+                ];
+                let param = D3D12_ROOT_PARAMETER {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                    Anonymous: D3D12_ROOT_PARAMETER_0 {
+                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                            NumDescriptorRanges: ranges.len() as u32,
+                            pDescriptorRanges: ranges.as_ptr(),
+                        },
+                    },
+                };
+                let rs_desc = D3D12_ROOT_SIGNATURE_DESC {
+                    NumParameters: 1,
+                    pParameters: &param,
+                    ..Default::default()
+                };
+                let mut rs_blob = None;
+                D3D12SerializeRootSignature(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut rs_blob, None).unwrap();
+                let rs_blob = rs_blob.unwrap();
+                let rs: ID3D12RootSignature = device
+                    .CreateRootSignature(
+                        0,
+                        std::slice::from_raw_parts(rs_blob.GetBufferPointer().cast(), rs_blob.GetBufferSize()),
+                    )
+                    .unwrap();
+                let make_pso = |bc: &[u8]| -> ID3D12PipelineState {
+                    device
+                        .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                            pRootSignature: std::mem::ManuallyDrop::new(Some(rs.clone())),
+                            CS: D3D12_SHADER_BYTECODE {
+                                pShaderBytecode: bc.as_ptr().cast(),
+                                BytecodeLength: bc.len(),
+                            },
+                            ..Default::default()
+                        })
+                        .unwrap()
+                };
+                let write_pso = make_pso(&write_bc);
+                let read_pso = make_pso(&read_bc);
+
+                let rb_uav = host.uav_buffer(64).unwrap();
+                let mut rb_cpu: Option<ID3D12Resource> = None;
+                device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES {
+                            Type: D3D12_HEAP_TYPE_READBACK,
+                            ..Default::default()
+                        },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                            Width: 64,
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                            ..Default::default()
+                        },
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        None,
+                        &mut rb_cpu,
+                    )
+                    .unwrap();
+                let rb_cpu = rb_cpu.unwrap();
+
+                let dheap: ID3D12DescriptorHeap = device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: 3,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        NodeMask: 0,
+                    })
+                    .unwrap();
+                let inc = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+                let cpu0 = dheap.GetCPUDescriptorHandleForHeapStart();
+                let uav0 = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_UINT,
+                    ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 },
+                    },
+                };
+                device.CreateUnorderedAccessView(&tex, None, Some(&uav0), cpu0);
+                let uav1 = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_UAV {
+                            FirstElement: 0,
+                            NumElements: 16,
+                            StructureByteStride: 0,
+                            CounterOffsetInBytes: 0,
+                            Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                        },
+                    },
+                };
+                device.CreateUnorderedAccessView(
+                    &rb_uav,
+                    None,
+                    Some(&uav1),
+                    D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu0.ptr + inc },
+                );
+                let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture2D: D3D12_TEX2D_SRV {
+                            MostDetailedMip: 0,
+                            MipLevels: 1,
+                            PlaneSlice: 0,
+                            ResourceMinLODClamp: 0.0,
+                        },
+                    },
+                };
+                device.CreateShaderResourceView(
+                    &tex,
+                    Some(&srv),
+                    D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu0.ptr + 2 * inc },
+                );
+
+                let queue: ID3D12CommandQueue = device
+                    .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                        Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                let alloc: ID3D12CommandAllocator =
+                    device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                let list: ID3D12GraphicsCommandList =
+                    device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+                list.SetDescriptorHeaps(&[Some(dheap.clone())]);
+                list.SetComputeRootSignature(&rs);
+                list.SetComputeRootDescriptorTable(0, dheap.GetGPUDescriptorHandleForHeapStart());
+                list.ResourceBarrier(&[crate::host::transition(
+                    &tex,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )]);
+                list.SetPipelineState(&write_pso);
+                list.Dispatch(1, 1, 1);
+                list.ResourceBarrier(&[crate::host::transition(
+                    &tex,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                )]);
+                list.SetPipelineState(&read_pso);
+                list.Dispatch(1, 1, 1);
+                list.ResourceBarrier(&[crate::host::transition(
+                    &rb_uav,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                list.CopyBufferRegion(&rb_cpu, 0, &rb_uav, 0, 16);
+                list.Close().unwrap();
+
+                let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+                queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                queue.Signal(&fence, 1).unwrap();
+                fence
+                    .SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default())
+                    .unwrap();
+
+                let mut mapped: *mut std::ffi::c_void = std::ptr::null_mut();
+                rb_cpu.Map(0, None, Some(&mut mapped)).unwrap();
+                let got = std::slice::from_raw_parts(mapped.cast::<f32>(), 4).to_vec();
+                rb_cpu.Unmap(0, None);
+                assert_eq!(got, vec![1.0f32, 0.5, 0.25, 1.0]);
+            }
+        }
     }
 }

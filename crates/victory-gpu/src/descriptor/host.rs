@@ -5321,7 +5321,12 @@ fn buffer_uav(
 /// family takes the texture's format.
 /// shortcut: such a view (sRGB of UNORM, say) reads without its
 /// conversion; cast with castable formats if colors come out wrong.
-fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordered: bool) -> bool {
+fn fits(
+    texture: &ID3D12Resource,
+    mut format: Option<&mut DXGI_FORMAT>,
+    unordered: bool,
+    relaxed_r9g9b9e5: bool,
+) -> bool {
     use crate::resource::{DEPTH_FORMATS, family};
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
@@ -5363,6 +5368,14 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
         if let Some(format) = format {
             *format = d.Format;
         }
+        return true;
+    }
+    // `VICTORY_RELAXED_ALIAS=1`: an `R32_UINT` (42) texture created via
+    // `ID3D12Device10::CreateCommittedResource3` with `R9G9B9E5_SHAREDEXP` (67)
+    // in its castable format list may be viewed directly as `R9G9B9E5_SHAREDEXP`
+    // (or other listed 32-bit formats) without copying or overwriting the view
+    // format.
+    if !unordered && relaxed_r9g9b9e5 && own == 42 && matches!(view, 41..=43 | 67) {
         return true;
     }
     if family(view) != family(own) {
@@ -5527,7 +5540,68 @@ fn make_twinned(
                     }
                 }
                 let mut desc = desc.as_ref().map(srv_desc);
-                if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false) {
+                if copy.relaxed_r9g9b9e5 && crate::resource::desc_format(resource) == 67 {
+                    let r9 = DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
+                    match &mut desc {
+                        Some(d) if d.Format.0 == 0 => d.Format = r9,
+                        Some(_) => {}
+                        None => {
+                            // SAFETY: a live resource.
+                            let own = unsafe { texture.GetDesc() };
+                            let whole = match own.Dimension {
+                                D3D12_RESOURCE_DIMENSION_TEXTURE3D => D3D12_SHADER_RESOURCE_VIEW_DESC {
+                                    Format: r9,
+                                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE3D,
+                                    Shader4ComponentMapping: 5768,
+                                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                        Texture3D: D3D12_TEX3D_SRV {
+                                            MostDetailedMip: 0,
+                                            MipLevels: u32::MAX,
+                                            ResourceMinLODClamp: 0.0,
+                                        },
+                                    },
+                                },
+                                D3D12_RESOURCE_DIMENSION_TEXTURE2D if own.DepthOrArraySize > 1 => {
+                                    D3D12_SHADER_RESOURCE_VIEW_DESC {
+                                        Format: r9,
+                                        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+                                        Shader4ComponentMapping: 5768,
+                                        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                            Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                                                MostDetailedMip: 0,
+                                                MipLevels: u32::MAX,
+                                                FirstArraySlice: 0,
+                                                ArraySize: u32::from(own.DepthOrArraySize),
+                                                PlaneSlice: 0,
+                                                ResourceMinLODClamp: 0.0,
+                                            },
+                                        },
+                                    }
+                                }
+                                _ => D3D12_SHADER_RESOURCE_VIEW_DESC {
+                                    Format: r9,
+                                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                                    Shader4ComponentMapping: 5768,
+                                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                        Texture2D: D3D12_TEX2D_SRV {
+                                            MostDetailedMip: 0,
+                                            MipLevels: u32::MAX,
+                                            PlaneSlice: 0,
+                                            ResourceMinLODClamp: 0.0,
+                                        },
+                                    },
+                                },
+                            };
+                            desc = Some(whole);
+                        }
+                    }
+                }
+                if !fits(
+                    texture,
+                    desc.as_mut().map(|d| &mut d.Format),
+                    false,
+                    copy.relaxed_r9g9b9e5,
+                ) {
                     return None;
                 }
                 // Levels on demand (`crate::tiles`): a texture made level by
@@ -5619,7 +5693,7 @@ fn make_twinned(
                 }
                 None => texture,
             };
-            if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true) {
+            if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true, false) {
                 return None;
             }
             // SAFETY: a live texture and a slot of our heap.

@@ -204,6 +204,19 @@ static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
 /// as [`upload`] does. False if the copy cannot be made: the caller fills
 /// the texture from title memory, as before.
 pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
+    // `VICTORY_RELAXED_ALIAS=1`: when `placed` shares `source`'s castable
+    // `HostTexture` directly, no staging copy or extra barriers are needed;
+    // the caller's normal `ensure_state_copy(SHADER_RESOURCE)` transitions
+    // the shared resource cleanly.
+    if crate::resource::relaxed_alias()
+        && let (Some(to_copy), Some(from_copy)) = (
+            crate::resource::host_copy(placed),
+            crate::resource::host_copy(source),
+        )
+        && std::sync::Arc::ptr_eq(&to_copy, &from_copy)
+    {
+        return true;
+    }
     const TARGET_OR_UNORDERED: u32 = 0x4 | 0x8;
     const COPY_DEST: u32 = 0x400;
     const COPY_SOURCE: u32 = 0x800;
