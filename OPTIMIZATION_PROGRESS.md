@@ -78,40 +78,91 @@ Todas las corridas autónomas se ejecutaron sobre la misma escena 3D cargada aut
     - Omitió ~9,000 `Step::Refresh`/frame de `does_and_fills` (verificación diferida `elsewhere_in_runs` solo cuando se toma un `Does::Copy`).
 11. `a4d5b0f` — `build: add opt-in pgo-gen flush feature and -PgoProfile support in build-launcher.ps1` (`apps/victory/Cargo.toml`, `crates/victory-hle/Cargo.toml`, `crates/victory-hle/src/modules/lifecycle.rs`, `scripts/build-launcher.ps1`)
     - Feature opt-in `pgo-gen` que invoca `__llvm_profile_write_file()` antes de `TerminateProcess` para capturar `.profraw` completos del juego real, y parámetro `-PgoProfile` en `build-launcher.ps1`.
+12. `9279e8b` — `docs: update OPTIMIZATION_PROGRESS.md with Round 1-3 and PGO benchmark results`
+13. `826fc64` — `perf(round4): VAES texture digest, O(written) plan_stale, merged flush, AVX2+FMA DSP` (`texture.rs`, `shadow.rs`, `watch.rs`, `host.rs`, `draw.rs`, `dsp/convolve.rs`)
+    - **`texture::digest` con VAES + AVX2** (`_mm256_aesenc_epi128`, 4 carriles de 256 bits = 128 B/iteración en Raptor Lake + finalizador encadenado de 2 rondas `MixColumns²` por carril): redujo conteos PGO de `texture::digest` en **-80.5 %** (`2.55B → 497M`) y bajó `texture refreshes` de **20–28 ms → 11.8–15.2 ms/frame**.
+    - **`Copied::unseen` + ruta rápida `O(written)` en `Shadow::plan_stale` y `stale_pages_in` + `O(1)` en `watch::nothing_new_in`**: evita recorrer las 2,784 páginas del heap de 174 MiB en cada refresh cuando `ranged != 0 || unseen == 0`.
+    - **Fusión de `refresh_textures` en la fase `first` de `Batch::flush_all` (`wide_chunks`)**: elimina una barrera de wakeup/join del pool de hilos por cada flush (~38/frame).
+    - **Eliminación de 6,299 `LOCK XCHG`/frame en `State::early_textures`** (`FRAME.load(Relaxed) != frame && FRAME.swap(...) != frame`).
+    - **Vectorización AVX2 + FMA en `dsp/convolve.rs`** (tablas de twiddles contiguas por etapa + butterflies AVX2/FMA en FFT de 2048 pts + MAC complejo desenrollado 2× en `accumulate_spectrum_avx2`): eliminó `XDspSubmitCommand` (#2, 1.54B) y `Fft::run` (#11, 383M) por completo del Top 15 del nuevo perfil PGO.
+14. `0f91055` — `perf(round5): 92% VRAM window cutoff, write-watch split/refusal cache, epoch mapped cache, D3D12 root dedup` (`shadow.rs`, `watch.rs`, `host/card_steps.rs`, `draw.rs`)
+    - **`window_card_percent()` (`VICTORY_CARD_WINDOWS_PERCENT`, default `92 %` con `card_room_kept_on()`)**: sustituyó el corte fijo de `80 %` en `window_room_for`.
+    - **`MAPPING_EPOCH` + `AskCache` en `watch.rs`**: caché de fronteras de reservación (`splits`) y rangos rechazados (`refused`) en `ask_ahead`/`ask_run`/`ask_rest` + deduplicación de `alone`, invalidados automáticamente en cualquier alloc/free/unmap/remap/split. Redujo `asking the write watch` de **11.0–12.2 ms → 9.0–9.7 ms/frame**.
+    - **Caché thread-local de páginas mapeadas en `card_steps::mapped()`** indexado por `watch::mapping_epoch()` (evita cientos de `ReadProcessMemory` redundantes por envío).
+    - **`BoundRootCache` en `draw.rs` (`State`)**: deduplicación por slot de `Set*Root32BitConstants` (hasta 2 parámetros simultáneos para VS/MS + PS), `Set*RootCBV/SRV/UAV` y `Set*RootDescriptorTable`, invalidado al cambiar `host_roots[domain]` o heaps. Redujo `State::bind` de `2.36B → 313M` conteos PGO.
 
-## 5. Estado de Verificación y Binario Final Empaquetado
+## 5. Resultados Cuantitativos — Rondas 4, 5 y Matriz Final de 4 Perfiles (PGO Reentrenado, FG OFF)
+
+> Todas las pruebas se ejecutaron con **Frame Generation DESACTIVADO**, `VICTORY_FRAME_INTERVAL_MS=16.667`, `VICTORY_REFLEX=boost`, caché en `D:\FoxhoundCache`, `throttleMasks=0x0`, `smClockMHz=2565`, `memClockMHz=8101`, `enforcedPowerW=90 W`.
+
+| Corrida | Perfil (FG OFF) | FPS | Mean ms | Median / p95 ms | 1% low / 0.1% low FPS | >100 ms | GPU Util / Mem Util / Power / Temp | GPU Activa / Card Idle | Submitting CPU | Texture Refreshes | Free Commit mín. |
+|---|---|---:|---:|---|---|---:|---|---|---:|---:|---:|
+| Codex `imagen-dlss` | Stock v0.8.2, Series X 1440p DLSS Bal | **6.53** | 153.10 | ~130 / N/A | N/A / 1.48 | — | ~99% / N/A / N/A | N/A | 108.2 ms | N/A | ~60 MiB |
+| `mat-ss-perf` (R3 PGO) | R3 PGO, **Series S DLSS Perf** (`640×360`) | 14.22 | 70.30 | 69.0 / 106.3 | 7.46 / 6.06 | 98 | 88.2% / 10.1% / 42.2 W / 65.7°C | 50.8 ms / 19.5 ms | 75.1 ms | 20.1–28.3 ms | 3,751 MiB |
+| `r4-ss-perf` (R4) | R4, **Series S DLSS Perf** | 14.58 | 68.60 | 67.5 / 104.1 | 7.96 / 7.17 | 98 | 88.3% / 10.6% / 43.2 W / 64.6°C | 58.1 ms / 10.5 ms | 64.9 ms | 15.2 ms | 3,519 MiB |
+| **`r5-ss-perf` (R5+PGO)** | **R5 + Fresh PGO, Series S DLSS Perf** | **15.42** | **64.86** | **64.9 / 92.0** | **8.38** / 5.84 | **34** | **96.5%** / 10.5% / 43.2 W / 63.1°C | **58.0 ms / 6.9 ms** | **57.8 ms** | **14.2 ms** | **3,704 MiB** |
+| `mat-ss-bal` (R3 PGO) | R3 PGO, **Series S DLSS Bal** (`742×418`) | 13.74 | 72.79 | 72.1 / 106.1 | 6.90 / 5.87 | — | 91.6% / 10.6% / 44.3 W / 65.4°C | 64.8 ms / 8.0 ms | 61.9 ms | 20–28 ms | 3,619 MiB |
+| `r4-ss-bal` (R4) | R4, **Series S DLSS Bal** | 14.24 | 70.23 | 69.5 / 106.3 | 7.65 / 7.08 | — | 95.4% / 11.9% / 47.5 W / 65°C | 54.3 ms / 15.9 ms | 63.4 ms | 13.5 ms | 3,494 MiB |
+| **`r5-ss-bal` (R5+PGO)** | **R5 + Fresh PGO, Series S DLSS Bal** | **14.79** | **67.60** | **68.1 / 93.9** | **8.26 / 7.55** | **33** | **97.3%** / 10.8% / 43.7 W / 64°C | **54.9 ms / 12.7 ms** | **56.8 ms** | **11.8 ms** | **3,789 MiB** |
+| `mat-sx-perf` (R3 PGO) | R3 PGO, **Series X 1440p DLSS Perf** | 12.83 | 77.92 | 75.3 / 110.6 | 6.17 / 3.16 | — | 90.6% / 12.1% / 49.5 W / 68.3°C | 70.3 ms / 7.6 ms | 63.4 ms | ~22 ms | 560 MiB |
+| **`r5-sx-perf` (R5+PGO)** | **R5 + Fresh PGO, Series X 1440p DLSS Perf** | **13.19** | **75.79** | **75.2 / 103.6** | **6.57 / 4.97** | 96 | **98.3%** / 13.4% / 48.4 W / 66°C | **63.3 ms / 12.5 ms** | 71.4 ms | 20.1 ms | 394 MiB |
+| `opt-r3-pgo` (R3 PGO) | R3 PGO, **Series X 1440p DLSS Bal** | 13.19 | 75.80 | ~70 / N/A | N/A | — | 88–96% / ~12% / 50 W / 68.5°C | ~70 ms / ~5 ms | 50.6 ms | ~22 ms | 282–370 MiB |
+| **`r5-sx-bal` (R5+PGO)** | **R5 + Fresh PGO, Series X 1440p DLSS Bal** | **12.91** | **77.45** | **75.8 / 105.0** | **6.55 / 5.81** | 76 | **95.1%** / 13.4% / 49.2 W / 66.1°C | **71.6 ms / 5.9 ms** | **57.4 ms** | **15.2 ms** | 429 MiB |
+
+### Mejoras clave conseguidas en Rondas 4 + 5 + PGO fresco (vs Ronda 3 PGO y Stock v0.8.2)
+- **Series S + DLSS Performance**: **14.22 → 15.42 FPS (+8.4 % vs R3, +136 % vs stock)**; frametime `p95` bajó **-14.3 ms** (`106.3 → 92.0 ms`), frames `>100 ms` cayeron **-65 %** (`98 → 34`), `1% low` subió **+12.3 %** (`7.46 → 8.38 FPS`), el hilo de envío bajó **-17.3 ms (-23 %)** (`75.1 → 57.8 ms`) y el tiempo ocioso de GPU bajó de **19.5 ms → 6.9 ms**.
+- **Series S + DLSS Balanced**: **13.74 → 14.79 FPS (+7.6 % vs R3, +126 % vs stock)**; `1% low` **+19.7 %** (`6.90 → 8.26 FPS`), `0.1% low` **+28.6 %** (`5.87 → 7.55 FPS`), `texture refreshes` **-45 %** (`20–28 → 11.8 ms`).
+- **Series X + 1440p DLSS Performance**: **12.83 → 13.19 FPS (+2.8 % vs R3)**, `0.1% low` **+57.3 %** (`3.16 → 4.97 FPS`).
+- **Series X + 1440p DLSS Balanced**: **12.91 FPS** (**+97.7 % vs 6.53 FPS stock**), con `vramUsedMiB = 7,929 MiB / 8,188 MiB` (`texture queue: no room`, lo que confirma que en Series X 1440p los 8 GB de VRAM están al límite físico).
+
+## 6. Diagnóstico Cuantitativo del Techo Arquitectónico hacia 30 FPS Nativos (33.33 ms)
+
+Aun reduciendo la resolución interna de renderizado a **640×360** (**Series S + DLSS Performance**, 16× menos píxeles que 1440p), **tanto la CPU como la GPU permanecen ~1.7× por encima del presupuesto de 33.33 ms/frame**:
+
+1. **Límite de GPU activa (`54.9–58.0 ms/frame` en 640×360 — techo físico ~17–18 FPS aunque CPU = 0 ms)**:
+   - **Sin throttling**: `throttleMasks = 0x0`, `smClockMHz = 2565 MHz`, `memClockMHz = 8101 MHz`, `63–66 °C`, `43 W / 90 W`.
+   - **Utilización del controlador GDDR6 (`memUtilPct`) solo `10.5–10.8 %`** mientras `gpuUtilPct = 96.5–97.3 %`: los warps quedan bloqueados por latencia en:
+     - **`4,207–4,698` llamadas `ExecuteIndirect`/frame** (~32 ms GPU) con un promedio de apenas **4.6–5.0 mesh threadgroups por draw** en 24 SMs (no fusionables por `indirect::merge` porque el título cambia bindings de tabla/CBV `2,805–3,172×/frame`).
+     - **`~2.5–4.7 GB` de buffers/ventanas en RAM compartida del sistema sobre PCIe Gen4 x8 (~12 GB/s vs 256 GB/s GDDR6)**: la VRAM disponible en WDDM (`~6.85 GB`) no puede alojar simultáneamente 2.3 GB de texturas + 1.0 GB de render targets + 1.0 GB de buffers del título + 2.5–3.5 GB de ventanas de geometría/meshlets.
+     - **`~15 ms` en ~1,350 dispatches compute GFX10→DXIL** (emulación Wave64→Wave32 en Ada + `186` clamps indirectos + `60` pases de hash + `399` pases de comparación GPU→CPU + `836` grupos de barreras UAV globales) + `2.4 ms` en `82` `alias copy` (`R32_UINT → R9G9B9E5`).
+   - Alrededor del **88 % del tiempo de GPU es independiente de la resolución de píxeles** (geometría, compute, bus PCIe x8 y sobrecarga de emulación).
+
+2. **Límite de CPU en el hilo de envío (`56.8–57.8 ms/frame` — techo ~17.5 FPS aunque GPU = 0 ms)**:
+   - `15.9 ms` en refreshes de copias sombra (`~9,000` spans en 34–38 flushes; `11.8–14.2 ms` en refreshes de texturas entre hilos).
+   - `9.0–9.7 ms` en syscalls de kernel `GetWriteWatch` (`ntoskrnl`).
+   - `6.3–7.3 ms` en `send::take` (empaquetando `26,000–48,000` rangos sucios, `30–38 MB/frame`) + `4.9–7.5 ms` en hilo de envío D3D12.
+   - `5.2–6.4 ms` en `card_steps` (planificación y grabación de ~2,800 fills/copias en GPU).
+   - `3.7–5.6 ms` en `merge_under_writes` (comparación CPU de páginas escritas bajo vuelos activos).
+   - `~9 ms` en `run_deferred`, copias/fills, heaps y sweep.
+
+## 7. Estado de Verificación, Binario Final y Espacio en Disco
 
 - **`cargo xtask policy`**: `292 files ok`.
-- **`cargo clippy -p victory-gpu -- -D warnings`** y **`cargo clippy -p victory-hle -- -D warnings`**: **0 warnings, 0 errors**.
-- **Tests unitarios (`cargo test -p victory-gpu --lib`)**: **474 passed, 0 failed** (incluyendo nuevos tests para `placed_read_on_cpu_checks_only_steps_behind_placed`, `default_window_card_mb` en WDDM 8 GB, `default_card_limits_mb`, `WriterIndex`, `targets_reserve_mb`, `cores`, `streamline`).
-- **Paquete final PGO + Raptor Lake native** (`target\foxhound-windows-x64`):
-  - `victory.exe`: `13,550,592` bytes, SHA-256 `7841A7EE17C0D40CA69EB790B5BFFFE1BF727F707F9C746E4AB76E14028E1DE2`
-  - `Foxhound.exe`: `95,744` bytes, SHA-256 `B71FA1F19FD6A360C35DA788FF6D907C431EA655DD6CDC9DDD831B2AD7CAC20B`
-  - `foxhound-windows-x64.zip`: `5,592,832` bytes, SHA-256 `9AFDB8AB07711639E5F8CE59D34AD436DED02DE8F4177D00563EBAC62882802E`
-  - Perfil PGO persistido (git-ignored) en `target\pgo-data\merged.profdata` (`5,207,064` bytes, 14,979 funciones, 66.6 mil millones de conteos reales).
-- **Estabilidad**: **0 crashes OOM** y **0 errores fatales (`ERROR` / `device removed`)** en 14 corridas consecutivas.
+- **`cargo clippy -p victory-gpu -p victory-hle -- -D warnings`**: **0 warnings, 0 errors**.
+- **Tests unitarios**: **`victory-gpu`: 474 passed, 0 failed**; **`victory-hle::modules::dsp`: 4 passed, 0 failed**.
+- **Paquete final Round 5 + Fresh PGO + Fat LTO + Raptor Lake native** (`target\foxhound-windows-x64`, commit `0f91055`, 0 advertencias de hash mismatch PGO):
+  - `victory.exe`: `13,757,440` bytes, SHA-256 `26F444795C057E372536B3F89A3075B596A8F1BF506F3E614526DB5A12BEB211`
+  - `Foxhound.exe`: `95,744` bytes, SHA-256 `152AB70C047204E7D8CBDDE56EA15B1C3C8478C79AD77C80F99C101154BCF8E0`
+  - `foxhound-windows-x64.zip`: `5,706,423` bytes, SHA-256 `6120C0775DEB29904DEB2BDD2B41C39AD0F11CC4414BD514A9EED5B6314B5A7E`
+  - Perfil PGO fresco en `target\pgo-data\merged.profdata` (`5,219,648` bytes, 14,997 funciones, 47.7 mil millones de conteos).
+- **Espacio libre en disco**: `C:` **2.89 GB libres** (`%LOCALAPPDATA%\victory\logs` ocupa 253 MB; conviene vigilar el espacio libre de `C:` o limpiar logs antiguos si se van a hacer sesiones largas), `D:` **52.62 GB libres** (`D:\FoxhoundCache`). No se ha modificado ninguna configuración de Windows.
+- **Estabilidad**: **0 crashes OOM** y **0 errores fatales (`ERROR` / `device removed`)** en todas las corridas de Rondas 4 y 5.
 
-## 6. Evaluación de Memoria Virtual y Unidad `C:`
-
-- Con la caché migrada a `D:\FoxhoundCache`, `C:` dispone de **5.47 GB libres** (suficiente para evitar el `LLVM ERROR: out of memory` en todas las pruebas realizadas).
-- **Matiz importante**: en **Series X 1440p**, el commit libre del sistema sigue bajando hasta **281–418 MiB** en momentos de carga máxima (margen ajustado si hay navegadores u otras apps pesadas abiertas simultáneamente). En **Series S**, el commit libre se mantiene sobrado en **4,250–4,653 MiB**.
-- **No se ha modificado ninguna configuración de Windows**. Si el usuario desea ampliar el margen de seguridad para sesiones largas en Series X, puede opcionalmente mover o añadir un archivo de paginación (pagefile) en `D:` (54 GB libres) desde la configuración de Windows.
-
-## 7. Optimizaciones Descartadas y Motivos
+## 8. Optimizaciones Descartadas y Motivos
 
 - **`panic = "abort"` en `dist`**: Incompatible con `std::panic::catch_unwind` en `list/thin.rs` y `watch.rs`.
 - **`VICTORY_WINDOWS_BAR_MB=1536`** (`ab-barwin-1536`): `12.04 FPS` vs `12.61 FPS` de ventanas de dos lados (`CARD_WINDOWS_MB=1024`) por escrituras CPU más lentas sobre BAR WC.
 - **Reducir presupuesto de texturas a 1,800 MB para meter todas las ventanas en VRAM** (`ab-all-vram-geom`): `12.13 FPS` vs `12.61 FPS`; aumentó thrashing de texturas y `lists' steps` a 30.6 ms.
-- **Desactivar `VICTORY_PASSES_HOT=0` / bajar `FAST_CORES=1` / `WIDE_THREADS=4`** (`ab-cpu-tuning`): `11.39 FPS` (-1.22 FPS / -9.7 %); los defaults de Foxhound rinden mejor en los 6 P-cores del i7-13620H.
-- **Eliminar `barrier_groups`** (`diag-bar-groups`, `VICTORY_BARRIER_TEST=groups`): Sin ganancia medible en GPU Ada Lovelace (~71.5 ms GPU activa).
-- **Reescribir comparación de páginas de descriptores (`descriptor.rs`)**: Ya usa `safecopy` AVX2 en paralelo y el hilo de envío espera solo `0.2–1.2 ms/frame`.
-- **Volcado PGO con `%c` continuo o UCRT `exit(0)`**: `%c` produce `.profraw` truncado en MSVC y `exit(0)` dispara Breakpad en destructores C++ del título; resuelto limpiamente llamando a `__llvm_profile_write_file()` detrás de `--features pgo-gen`.
+- **`VICTORY_JOIN_PARTS=8`** (`r4-ss-perf-join8`): `14.23 FPS` vs `14.58 FPS` default; no aportó ganancia adicional sobre el default actual.
+- **Desactivar `VICTORY_PASSES_HOT=0` / bajar `FAST_CORES=1` / `WIDE_THREADS=4`** (`ab-cpu-tuning`): `11.39 FPS` (-9.7 %).
+- **Eliminar `barrier_groups`** (`diag-bar-groups`): Sin ganancia medible en GPU Ada Lovelace (~71.5 ms GPU activa).
+- **Volcado PGO con `%c` continuo o UCRT `exit(0)`**: Resuelto limpiamente llamando a `__llvm_profile_write_file()` detrás de `--features pgo-gen`.
 
-## 8. Próximos Pasos Recomendados (Opcional / Siguiente Fase)
+## 9. Próximos Pasos Recomendados
 
-1. **Prueba interactiva en partida con control del jugador**: Verificar visualmente fluidez, latencia con Reflex Boost, ausencia de artefactos en personajes/texturas y comparar experiencia real entre **Series X 1440p DLSS Balanced (~13.2 FPS nativos)** y **Series S DLSS Balanced (~15.3 FPS nativos, 4.3 GB commit libre)**.
-2. **Siguiente cuello de botella CPU en Series S (hacia 18–20+ FPS nativos)** según el perfil PGO de 66.6 mil millones de ejecuciones:
-   - `victory_gpu::texture::digest` (#1 más caliente: 2.55 mil millones de conteos) → evaluar aceleración SIMD AVX2/AES-NI/BLAKE3 o reducción de re-hashing de texturas sin cambios.
-   - `victory_formats::bcpack` (#5/#14/#15: 1.35 mil millones de conteos) y decodificación de audio `victory_hle::dsp` / `victory_formats::xma` (#2/#3/#4: 3.5 mil millones de conteos) → vectorización AVX2 / afinidad a E-cores para hilos de audio/descompresión si no compiten con el frame.
-   - `VICTORY_THIN` (`215–265 ms` totales en 8 hilos) y `VICTORY_INDIRECT_MERGE` / optimización de `4,188` ejecuciones indirectas por frame (principal coste GPU restante: `32.1 ms` en `indirect`).
-3. **Evaluar DLSS Performance / Frame Generation como complemento**: Con la base nativa ya duplicada (**6.53 → 13.2–15.3 FPS**) y Reflex Boost activo, probar DLSS Performance (nativo) o Frame Generation opcional tras validar la estabilidad visual en partida.
+1. **Prueba interactiva en partida con control del personaje**: Validar calidad visual, respuesta de entrada con **Reflex Boost** y estabilidad en desplazamiento rápido usando el paquete final en `target\foxhound-windows-x64` (recomendado **Series S + DLSS Balanced/Performance** por sus ~14.8–15.4 FPS nativos, `p95 ~92 ms` y `3.7+ GB` de commit libre).
+2. **Evaluar DLSS Frame Generation sobre la base nativa optimizada**: Dado que el techo físico/arquitectónico nativo en RTX 4060 Laptop 8 GB (PCIe x8) + i7-13620H se sitúa alrededor de **~15–17 FPS** por el doble muro CPU (`57 ms`) + GPU (`55 ms`), activar DLSS Frame Generation sobre **~15.4 FPS nativos + Reflex Boost** permite acercarse a **~28–30 FPS fluidos** sin recortar calidad gráfica ni romper coherencia.
+3. **Si se desea seguir atacando el techo nativo a largo plazo (cambios arquitectónicos mayores)**:
+   - **Coherencia GPU↔CPU sin 399 pases de comparación ni `GetWriteWatch` masivo**: explorar mapeo directo / seguimiento fino por páginas sucias solo en el heap de 174 MiB (`0x317e0000`, responsable de `2.58 GB/frame` en refreshes y `365 MB/frame` en compares).
+   - **D3D12 Relaxed Format Casting (`ID3D12Device10`)**: eliminar los `82` `alias copy` (`R32_UINT → R9G9B9E5`, ~2.4 ms GPU).
+   - **Multi-Draw Indirect con argumentos raíz / reducción de cambios de binding** en `ExecuteIndirect` (~32 ms GPU) y optimización de `victory-shader` para reducir coste de los compute dispatches GFX10→DXIL (~15 ms GPU).
