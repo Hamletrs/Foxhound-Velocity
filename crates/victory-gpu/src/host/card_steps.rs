@@ -809,18 +809,34 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
 
 /// Whether every page of `[from, to)` can be read (through the kernel:
 /// asking Windows walks the page tables, milliseconds in the title's heap).
-/// `known`: pages that could be, of the same submission: its fills' places
-/// lie eight to a page, and each was read whole to find out.
-fn mapped(from: usize, to: usize, known: &mut HashMap<usize, ()>) -> bool {
+/// Cached across submissions in a thread-local set invalidated whenever any
+/// title memory allocation, free, unmap, or remap advances
+/// [`crate::watch::mapping_epoch`].
+fn mapped(from: usize, to: usize) -> bool {
     const PAGE: usize = 4096;
-    (from / PAGE..to.div_ceil(PAGE)).all(|page| {
-        known.contains_key(&page) || {
-            let there = read_into((page * PAGE).max(from) as *const u8, &mut [0]);
-            if there {
-                known.insert(page, ());
-            }
-            there
+    const MAX_CACHED_PAGES: usize = 65_536;
+    thread_local! {
+        static CACHE: std::cell::RefCell<(u64, HashMap<usize, ()>)> =
+            std::cell::RefCell::new((0, HashMap::default()));
+    }
+    let epoch = crate::watch::mapping_epoch();
+    CACHE.with_borrow_mut(|(cached_epoch, known)| {
+        if *cached_epoch != epoch {
+            known.clear();
+            *cached_epoch = epoch;
         }
+        (from / PAGE..to.div_ceil(PAGE)).all(|page| {
+            known.contains_key(&page) || {
+                let there = read_into((page * PAGE).max(from) as *const u8, &mut [0]);
+                if there {
+                    if known.len() >= MAX_CACHED_PAGES {
+                        known.clear();
+                    }
+                    known.insert(page, ());
+                }
+                there
+            }
+        })
     })
 }
 
@@ -1089,7 +1105,6 @@ impl Host {
         // Some 2,800 fills a frame, of a few hundred places: what holds each
         // is looked for once, as long as no copy is added to the writers.
         let mut held: HashMap<(usize, usize), Arc<Shadow>> = HashMap::with_capacity_and_hasher(chosen.len(), Default::default());
-        let mut room: HashMap<usize, ()> = HashMap::with_capacity_and_hasher(chosen.len().min(512), Default::default());
         for &(i, level) in &chosen {
             let Some(((src, _), (dst, _))) = reads_writes(&does[i]) else {
                 continue;
@@ -1112,7 +1127,7 @@ impl Host {
             let number = match places.get(&place) {
                 Some(&number) => number,
                 None => {
-                    if !mapped(src, src + len, &mut room) {
+                    if !mapped(src, src + len) {
                         return Err("not all of what it reads is mapped");
                     }
                     read_at.push(Place { from: place.0, src, len, level, slot: false, at: 0 });
@@ -1128,7 +1143,7 @@ impl Host {
                     if elsewhere_in_runs(runs, Arc::as_ptr(&to) as usize, dst, dst + len) {
                         return Err("another host copy of what it writes is read");
                     }
-                    if !mapped(dst, dst + len, &mut room) {
+                    if !mapped(dst, dst + len) {
                         return Err("not all of what it writes is mapped");
                     }
                     // What the steps behind it read of it is in that host

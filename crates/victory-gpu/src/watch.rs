@@ -26,9 +26,48 @@
 //! it has nothing). `VICTORY_VIEW_GUARD=0`: each address for itself, as
 //! before.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::{Bound, RangeBounds};
 use std::sync::{Condvar, Mutex, RwLock};
+
+/// Monotonic generation bumped whenever any title virtual memory allocation,
+/// free, unmap, remap, or view split occurs. Used to safely invalidate
+/// cross-submission caches of mapped pages and write-watch reservation splits.
+static MAPPING_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[inline]
+pub(crate) fn mapping_epoch() -> u64 {
+    MAPPING_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[inline]
+fn bump_mapping_epoch() {
+    MAPPING_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+struct AskCache {
+    epoch: u64,
+    /// Proven reservation split boundaries (page numbers where `ask_run` had
+    /// to split between two distinct reservations).
+    splits: BTreeSet<usize>,
+    /// Single page ranges `(first, last)` that `GetWriteWatch` refused
+    /// (non-write-watched / view / uncommitted spans).
+    refused: HashSet<(usize, usize)>,
+}
+
+fn ask_cache() -> std::sync::MutexGuard<'static, AskCache> {
+    static CACHE: std::sync::OnceLock<Mutex<AskCache>> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            Mutex::new(AskCache {
+                epoch: 0,
+                splits: BTreeSet::new(),
+                refused: HashSet::new(),
+            })
+        })
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
 
 /// The unit tracked and copied: 64 KiB, the console's page (the kernel's
 /// 4 KiB pages fold into it). Finer units made the checks of the world's
@@ -477,24 +516,41 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     if kept() {
         return;
     }
+    let epoch = mapping_epoch();
+    let (splits, refused) = {
+        let mut cache = ask_cache();
+        if cache.epoch != epoch {
+            cache.splits.clear();
+            cache.refused.clear();
+            cache.epoch = epoch;
+        }
+        (cache.splits.clone(), cache.refused.clone())
+    };
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
         // Not view memory known by its bits: the kernel would refuse the
         // asking (and, asked together with others, theirs).
         .filter(|r| r.0 < r.1 && !published(r.0, r.1))
         .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+        .filter(|pair| !refused.contains(pair))
         .collect();
     if pieces.len() < 2 {
         return;
     }
     pieces.sort_unstable();
+    pieces.dedup();
+    if pieces.len() < 2 {
+        return;
+    }
     // The submission's one asking stands ([`ask_once`]): what it does not
     // hold is left to `writes`.
     if journal().kept {
         return;
     }
     // The runs asked about: pieces close together, with the pages between
-    // them, which the kernel's asking walks and resets too.
+    // them, which the kernel's asking walks and resets too — broken at
+    // proven reservation boundaries so `ask_run` does not repeatedly fail
+    // across reservations every submission.
     let mut runs = Vec::new();
     let mut i = 0;
     while i < pieces.len() {
@@ -504,6 +560,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         while k < pieces.len()
             && pieces[k].0 <= last + AHEAD_GAP
             && last.max(pieces[k].1) - first <= AHEAD_MAX
+            && (pieces[k].0 <= last || splits.range((last + 1)..=pieces[k].0).next().is_none())
         {
             last = last.max(pieces[k].1);
             k += 1;
@@ -513,9 +570,15 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     }
     // Those pages held ([`hold_pages`]) until the answers are in the journal.
     let _held = Askings::hold_or_all(merged(runs.iter().map(|&(.., first, last)| (first, last)).collect()));
-    let (mut asked, mut written) = (Vec::new(), Vec::new());
+    let (mut asked, mut written, mut new_splits) = (Vec::new(), Vec::new(), Vec::new());
     for &(i, k, ..) in &runs {
-        ask_run(&pieces[i..k], &mut asked, &mut written);
+        ask_run(&pieces[i..k], &mut asked, &mut written, &mut new_splits);
+    }
+    if !new_splits.is_empty() && mapping_epoch() == epoch {
+        let mut cache = ask_cache();
+        if cache.epoch == epoch && cache.splits.len() < 4096 {
+            cache.splits.extend(new_splits);
+        }
     }
     note_hot(&written);
     merge_ahead(&mut asked);
@@ -832,19 +895,34 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     // (Read, not taken: holding only its own pages ([`hold_pages`]), this
     // asking lets other threads ask meanwhile, and the journal goes on
     // answering them for what `ask_ahead` asked.)
+    let epoch = mapping_epoch();
+    let refused = {
+        let mut cache = ask_cache();
+        if cache.epoch != epoch {
+            cache.splits.clear();
+            cache.refused.clear();
+            cache.epoch = epoch;
+        }
+        cache.refused.clone()
+    };
     let mut ahead = journal().ahead.clone();
     merge_ahead(&mut ahead);
     // The ranges it asks about: those `ask_ahead` left, held until the
     // answers are in the journal.
-    let alone: Vec<(usize, usize)> = ranges
+    let mut alone: Vec<(usize, usize)> = ranges
         .iter()
         .filter(|&&(start, end)| start < end && !published(start, end))
         .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
         .filter(|&(first, last)| {
+            if refused.contains(&(first, last)) {
+                return false;
+            }
             let pos = ahead.partition_point(|&(a, _)| a <= first);
             !(pos > 0 && ahead[pos - 1].1 >= last)
         })
         .collect();
+    alone.sort_unstable();
+    alone.dedup();
     let _held = Askings::hold_or_all(merged(alone.clone()));
     // `ask_ahead` leaves a range that lies alone to `writes`, which asks
     // once per flush: with one asking for the submission that was every
@@ -855,17 +933,28 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     // to ask about a range not held.)
     let mut written = Vec::new();
     let mut extra: Vec<(usize, usize)> = Vec::new();
+    let mut new_refused: Vec<(usize, usize)> = Vec::new();
     for (first, last) in alone {
         let pos = ahead.partition_point(|&(a, _)| a <= first);
         let covered = (pos > 0 && ahead[pos - 1].1 >= last)
             || extra.iter().any(|&(a, b)| a <= first && last <= b);
-        if !covered && let Some(pages) = kernel_written(first, last) {
-            written.extend(pages);
-            extra.push((first, last));
-            if extra.len() >= 16 {
-                ahead.append(&mut extra);
-                merge_ahead(&mut ahead);
+        if !covered {
+            if let Some(pages) = kernel_written(first, last) {
+                written.extend(pages);
+                extra.push((first, last));
+                if extra.len() >= 16 {
+                    ahead.append(&mut extra);
+                    merge_ahead(&mut ahead);
+                }
+            } else {
+                new_refused.push((first, last));
             }
+        }
+    }
+    if !new_refused.is_empty() && mapping_epoch() == epoch {
+        let mut cache = ask_cache();
+        if cache.epoch == epoch && cache.refused.len() < 8192 {
+            cache.refused.extend(new_refused);
         }
     }
     if !extra.is_empty() {
@@ -942,7 +1031,12 @@ fn elsewhere(at: usize, len: usize) -> Vec<(usize, Vec<usize>)> {
 /// fails, as a run across two reservations or into memory that is not
 /// write-watched does. A piece alone is left to [`writes`]. Adds what was
 /// asked to `asked` and the pages found written to `written`.
-fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: &mut Vec<(usize, u16)>) {
+fn ask_run(
+    pieces: &[(usize, usize)],
+    asked: &mut Vec<(usize, usize)>,
+    written: &mut Vec<(usize, u16)>,
+    new_splits: &mut Vec<usize>,
+) {
     if pieces.len() < 2 {
         return;
     }
@@ -954,8 +1048,16 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
         return;
     }
     let (a, b) = pieces.split_at(pieces.len() / 2);
-    ask_run(a, asked, written);
-    ask_run(b, asked, written);
+    let before_a = asked.len();
+    ask_run(a, asked, written, new_splits);
+    let a_ok = asked.len() > before_a;
+    let before_b = asked.len();
+    ask_run(b, asked, written, new_splits);
+    let b_ok = asked.len() > before_b;
+    let a_end = a.iter().map(|p| p.1).max().unwrap_or(0);
+    if b[0].0 > a_end && ((a_ok && b_ok) || pieces.len() == 2) {
+        new_splits.push(b[0].0);
+    }
 }
 
 /// What [`writes`] would say of `[start, end)` from the journal alone, if
@@ -1786,6 +1888,7 @@ fn placeholder(block: usize) -> bool {
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
+    bump_mapping_epoch();
     if len == 0 || !known_holes() {
         return;
     }
@@ -3084,6 +3187,7 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
 /// ([`views_mapped`]). What is guarded of its pages at other views is opened,
 /// and not guarded again before the change is done ([`Remapping`]).
 pub fn title_memory_splitting(at: usize, len: usize) {
+    bump_mapping_epoch();
     let others: Vec<usize> = elsewhere(at, len).into_iter().flat_map(|(_, others)| others).collect();
     if others.is_empty() {
         return;
@@ -3269,6 +3373,7 @@ pub(crate) fn lost(what: &'static str, at: usize, len: usize) {
 /// place is under way and none begins ([`title_memory_reading`]). Taken
 /// around the whole change, the unmapping and the mapping again.
 pub fn title_memory_remapping() -> Remapping {
+    bump_mapping_epoch();
     // For the title's own threads ([`came_back`]).
     install();
     let met = MET.load(std::sync::atomic::Ordering::Relaxed);
@@ -3318,6 +3423,7 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    bump_mapping_epoch();
     crate::texback::remapped(at, len);
     open(&mut title_memory_changed(at, len), at, at.saturating_add(len));
 }
@@ -3328,6 +3434,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    bump_mapping_epoch();
     crate::texback::remapped(at, len);
     let mut g = title_memory_changed(at, len);
     if CHANGING.get().0 && len != 0 {
@@ -3352,6 +3459,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    bump_mapping_epoch();
     crate::shadow::write_combined_freed(at, len);
     let mut g = guards();
     let first = at / BLOCK;
