@@ -6884,8 +6884,21 @@ impl Host {
         // thread of its own, beside the planning and the look at flights
         // below; it is waited for where it was made before.
         let asked_first = (late && crate::watch::first() && !upcheck::on()).then(|| {
-            batch.copy_spans(runs);
-            let ranges: Vec<(usize, usize)> = batch.spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)).collect();
+            let extra = if card_steps::stage() > 0 && relay_exact() && flying() {
+                let written = line().written.clone();
+                if written.is_empty() {
+                    batch.copy_spans(runs);
+                    Vec::new()
+                } else {
+                    batch.copy_spans_with_card_reads(runs, &written)
+                }
+            } else {
+                batch.copy_spans(runs);
+                Vec::new()
+            };
+            let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(batch.spans.len() + extra.len());
+            ranges.extend(batch.spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
+            ranges.extend(extra);
             SPLIT[8].fetch_add(ahead.so_far(), Ordering::Relaxed);
             let first = crate::watch::ask_first(ranges);
             ahead.part(0);
@@ -7005,16 +7018,31 @@ impl Host {
         // One write-watch asking for everything the submission refreshes
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
         if crate::watch::once() {
+            let mut own_ranges: Vec<(usize, usize)> = Vec::new();
             if asked_first.is_some() {
                 if let Some(own) = &own {
                     batch.extend_copy_spans(&[own.list()]);
+                    if !waited_for_flights && !settled_for_sweep {
+                        for step in &own.list().deferred().copies {
+                            if let Step::Refresh(shadow, at, len) = step
+                                && shadow.asked_ahead()
+                            {
+                                own_ranges.push((*at, *at + *len));
+                            }
+                        }
+                    }
+                }
+                if waited_for_flights || settled_for_sweep {
+                    let Batch { spans, ranges, .. } = &mut batch;
+                    ranges.clear();
+                    ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
                 }
             } else {
                 batch.copy_spans(runs);
+                let Batch { spans, ranges, .. } = &mut batch;
+                ranges.clear();
+                ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
             }
-            let Batch { spans, ranges, .. } = &mut batch;
-            ranges.clear();
-            ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
             match asked_first {
@@ -7029,7 +7057,7 @@ impl Host {
                     if waited_for_flights || settled_for_sweep {
                         ASKED_FIRST[1].fetch_add(1, Ordering::Relaxed);
                         crate::watch::ask_once(&batch.ranges);
-                    } else if crate::watch::ask_more(&batch.ranges) {
+                    } else if !own_ranges.is_empty() && crate::watch::ask_more(&own_ranges) {
                         ASKED_FIRST[2].fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -9879,6 +9907,67 @@ impl Batch {
         self.extend_copy_spans(runs);
     }
 
+    /// Like [`copy_spans`], and in the same walk gathers coalesced spans of
+    /// fills/copies/placed copies that touch `written`, so `VICTORY_ASK_FIRST`
+    /// queries the pages `card_steps` will refresh on `own.list()` in parallel
+    /// instead of falling back to a synchronous `ask_more`.
+    fn copy_spans_with_card_reads(&mut self, runs: &[&HostList], written: &[(usize, usize)]) -> Vec<(usize, usize)> {
+        self.spans.clear();
+        self.spans_at.clear();
+        let mut last = (0, 0);
+        let mut extra: Vec<(usize, usize)> = Vec::new();
+        let push_extra = |extra: &mut Vec<(usize, usize)>, from: usize, to: usize| {
+            const JOIN_GAP: usize = 1 << 20;
+            if let Some(prev) = extra.last_mut()
+                && from <= prev.1.saturating_add(JOIN_GAP)
+                && to.saturating_add(JOIN_GAP) >= prev.0
+            {
+                prev.0 = prev.0.min(from);
+                prev.1 = prev.1.max(to);
+            } else {
+                extra.push((from, to));
+            }
+        };
+        for list in runs {
+            for step in &list.deferred().copies {
+                match step {
+                    Step::Refresh(shadow, address, len) => {
+                        let (from, to) = (*address, *address + *len);
+                        let key = std::sync::Arc::as_ptr(shadow) as usize;
+                        let at = if last.0 == key && key != 0 {
+                            last.1
+                        } else {
+                            match self.spans_at.entry(key) {
+                                std::collections::hash_map::Entry::Occupied(at) => *at.get(),
+                                std::collections::hash_map::Entry::Vacant(place) => {
+                                    place.insert(self.spans.len());
+                                    self.spans.push((shadow.clone(), from, to));
+                                    self.spans.len() - 1
+                                }
+                            }
+                        };
+                        last = (key, at);
+                        let span = &mut self.spans[at];
+                        (span.1, span.2) = (span.1.min(from), span.2.max(to));
+                    }
+                    Step::Fill(_, src, len, Some(_)) | Step::Copy(_, src, len)
+                        if *len > 0 && touches(written, *src, *src + *len) =>
+                    {
+                        push_extra(&mut extra, *src, *src + *len);
+                    }
+                    Step::Placed(p)
+                        if p.len > 0
+                            && (touches(written, p.src, p.src + p.len) || touches(written, p.dst, p.dst + p.len)) =>
+                    {
+                        push_extra(&mut extra, p.src, p.src + p.len);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        extra
+    }
+
     /// Merges the refreshed spans of `runs` into `self.spans`.
     fn extend_copy_spans(&mut self, runs: &[&HostList]) {
         // (Most come several times on end.)
@@ -10270,9 +10359,9 @@ impl Batch {
                     0,
                     |_| {},
                     refreshes.len(),
-                    32,
+                    64,
                     move |start, end| {
-                        let mut need = [0usize; 32];
+                        let mut need = [0usize; 64];
                         let mut need_len = 0usize;
                         let mut skipped = 0u64;
                         if many {

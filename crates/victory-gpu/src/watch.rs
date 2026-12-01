@@ -809,10 +809,15 @@ pub(crate) fn ask_more(ranges: &[(usize, usize)]) -> bool {
         ask_once(ranges);
         return true;
     };
-    // (Outside the journal's lock: `published` has locks of its own.)
+    // (Outside the journal's lock: `published` has locks of its own. `held` is
+    // sorted and merged by `merge_ahead`, so binary search is O(log H).)
     let all_held = ranges.iter().all(|&(start, end)| {
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        start >= end || published(start, end) || held.iter().any(|&(a, b)| a <= first && last <= b)
+        if start >= end {
+            return true;
+        }
+        let pos = held.partition_point(|&(a, _)| a <= first);
+        (pos > 0 && held[pos - 1].1 >= last) || published(start, end)
     });
     if all_held {
         return false;
