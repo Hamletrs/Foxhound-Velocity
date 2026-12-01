@@ -1511,6 +1511,10 @@ pub(crate) struct HostList {
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
     stamps: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource)>>,
+    /// With `VICTORY_GPU_TIMING=async`: set when submitted so `reset()` harvests
+    /// GPU timestamps only after the flight has landed.
+    #[cfg(feature = "diagnostics")]
+    timed_submitted: std::sync::atomic::AtomicBool,
 }
 
 /// A list's prelude: an allocator and a closed list.
@@ -2155,13 +2159,36 @@ fn card_budget() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_CARD_BUDGET").is_none_or(|v| v != "0"))
 }
 
-/// Whether each list of a submission runs and is timed on its own, slow
-/// ones logged with their commands (`VICTORY_GPU_TIMING`, diagnostics
-/// builds; the commands are noted with `VICTORY_D3D12_DRED` on).
+/// `VICTORY_GPU_TIMING` mode: `0` off, `1` synchronous per-list timing
+/// (legacy), `2` asynchronous non-serializing per-command timestamping
+/// (`VICTORY_GPU_TIMING=async`: preserves normal `late` pipelining and
+/// harvests timestamps on `HostList::reset`).
+#[cfg(feature = "diagnostics")]
+fn timing_mode() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_GPU_TIMING").ok().as_deref().map(str::trim) {
+        Some("async") => 2,
+        Some("1") | Some("true") | Some("yes") => 1,
+        _ => 0,
+    })
+}
+
+/// Whether synchronous per-list GPU timing is enabled (`VICTORY_GPU_TIMING=1`).
 #[cfg(feature = "diagnostics")]
 fn timing() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_GPU_TIMING"))
+    timing_mode() == 1
+}
+
+/// Whether either synchronous or asynchronous GPU command timestamping is on.
+#[cfg(feature = "diagnostics")]
+fn timing_any() -> bool {
+    timing_mode() > 0
+}
+
+/// Whether asynchronous non-serializing GPU command timestamping is on.
+#[cfg(feature = "diagnostics")]
+fn timing_async() -> bool {
+    timing_mode() == 2
 }
 
 /// `VICTORY_SPLIT_SUBMIT=N` (off by default): a submission goes to the
@@ -3046,7 +3073,12 @@ pub(crate) fn late() -> bool {
 fn late_stage() -> u8 {
     static STAGE: OnceLock<u8> = OnceLock::new();
     *STAGE.get_or_init(|| {
-        if std::env::var_os("VICTORY_GPU_TIMING").is_some() {
+        if std::env::var("VICTORY_GPU_TIMING")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|v| !v.is_empty() && v != "0" && v != "async")
+        {
             return 0;
         }
         match std::env::var("VICTORY_LATE_WAIT").as_deref() {
@@ -5122,6 +5154,8 @@ impl Host {
                 notes,
                 #[cfg(feature = "diagnostics")]
                 stamps: OnceLock::new(),
+                #[cfg(feature = "diagnostics")]
+                timed_submitted: std::sync::atomic::AtomicBool::new(false),
             })
         }
     }
@@ -7173,6 +7207,10 @@ impl Host {
             let back = crate::picked::with(declared, &picked.written);
             let mut texture_back_ranges = Vec::new();
             for list in runs {
+                #[cfg(feature = "diagnostics")]
+                if timing_async() {
+                    list.timed_submitted.store(true, Ordering::Release);
+                }
                 texture_back_ranges.extend(list.deferred().texture_backs.iter().map(crate::texback::Back::range));
             }
             let writes = runs.iter().flat_map(|l| l.deferred().writes.clone()).collect();
@@ -7266,6 +7304,10 @@ impl Host {
             let back = crate::picked::with(declared, &picked.written);
             let mut texture_back_ranges = Vec::new();
             for list in runs {
+                #[cfg(feature = "diagnostics")]
+                if timing_async() {
+                    list.timed_submitted.store(true, Ordering::Release);
+                }
                 texture_back_ranges.extend(list.deferred().texture_backs.iter().map(crate::texback::Back::range));
             }
             let writes = runs.iter().flat_map(|l| l.deferred().writes.clone()).collect();
@@ -7745,7 +7787,7 @@ impl HostList {
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
     fn stamps(&self) -> Option<&(ID3D12QueryHeap, ID3D12Resource)> {
-        if !timing() {
+        if !timing_any() {
             return None;
         }
         self.stamps
@@ -7834,10 +7876,12 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
-            // SAFETY: an open list, our heap and read-back buffer.
-            unsafe {
-                self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
-                self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
+            if count > 0 {
+                // SAFETY: an open list, our heap and read-back buffer.
+                unsafe {
+                    self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
+                    self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
+                }
             }
         }
         // SAFETY: our list.
@@ -7961,6 +8005,19 @@ impl HostList {
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
         self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        #[cfg(feature = "diagnostics")]
+        if timing_async() && self.timed_submitted.swap(false, Ordering::AcqRel) && !left_open {
+            static FREQ: OnceLock<u64> = OnceLock::new();
+            let frequency = *FREQ.get_or_init(|| {
+                host()
+                    .and_then(|h| unsafe { h.queue.GetTimestampFrequency().ok() })
+                    .unwrap_or(1)
+                    .max(1)
+            });
+            for (ms, op) in self.slowest(frequency, usize::MAX) {
+                crate::copystat::command_took(&op, ms);
+            }
+        }
         #[cfg(feature = "diagnostics")]
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
         {
@@ -8491,7 +8548,9 @@ impl HostList {
 
     #[cfg(feature = "diagnostics")]
     fn note(&self, what: impl FnOnce() -> String, range: Option<(u64, u64)>) {
-        if !dred_on() {
+        let dred = dred_on();
+        let async_timing = timing_async();
+        if !dred && !async_timing {
             crate::capture::op(std::ptr::from_ref(self) as usize, what);
             return;
         }
@@ -8504,12 +8563,14 @@ impl HostList {
             }
             let what = what();
             crate::capture::op(std::ptr::from_ref(self) as usize, || what.clone());
-            let text: Vec<u16> = what.encode_utf16().chain([0]).collect();
-            const UNICODE: u32 = 0;
-            // SAFETY: an open list; the marker is copied when recorded.
-            unsafe {
-                self.list.SetMarker(UNICODE, Some(text.as_ptr().cast()), 2 * text.len() as u32)
-            };
+            if dred {
+                let text: Vec<u16> = what.encode_utf16().chain([0]).collect();
+                const UNICODE: u32 = 0;
+                // SAFETY: an open list; the marker is copied when recorded.
+                unsafe {
+                    self.list.SetMarker(UNICODE, Some(text.as_ptr().cast()), 2 * text.len() as u32)
+                };
+            }
             self.notes
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -9391,6 +9452,98 @@ fn guarded_refreshes(runs: &[&HostList]) -> Vec<(usize, usize)> {
     out
 }
 
+/// P0 refresh census: tracks empty vs dirty refresh checks by shadow class
+/// `(is_window, is_card, watched_mode, size_bucket)` and top shadows.
+#[derive(Default)]
+struct P0RefreshState {
+    by_class: std::collections::HashMap<(bool, bool, u8, u8), (u64, u64, u64, u64)>,
+    by_shadow: std::collections::HashMap<(u64, u64), (u64, u64, bool, bool, u8)>,
+}
+
+static P0_REFRESHES: Mutex<Option<P0RefreshState>> = Mutex::new(None);
+
+fn p0_note_refresh(shadow: &crate::shadow::Shadow, from: usize, to: usize, empty: bool) {
+    let class = shadow.p0_class();
+    let span = shadow.span();
+    let bytes = to.saturating_sub(from) as u64;
+    let mut guard = P0_REFRESHES.lock().unwrap_or_else(|e| e.into_inner());
+    let st = guard.get_or_insert_with(Default::default);
+    let c = st.by_class.entry(class).or_default();
+    if empty {
+        c.0 += 1;
+        c.1 += bytes;
+    } else {
+        c.2 += 1;
+        c.3 += bytes;
+    }
+    if st.by_shadow.len() < 4096 || st.by_shadow.contains_key(&span) {
+        let s = st.by_shadow.entry(span).or_insert((0, 0, class.0, class.1, class.2));
+        if empty {
+            s.0 += 1;
+        } else {
+            s.1 += 1;
+        }
+    }
+}
+
+fn p0_refresh_line(frames: f64) {
+    if !crate::indirect::merge::p0_census() {
+        return;
+    }
+    let Some(st) = P0_REFRESHES.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        return;
+    };
+    let mut classes: Vec<_> = st.by_class.into_iter().collect();
+    classes.sort_by_key(|&(_, (e, _, d, _))| std::cmp::Reverse(e + d));
+    let unique_shadows = st.by_shadow.len();
+    let total_empty: u64 = classes.iter().map(|c| c.1.0).sum();
+    let total_dirty: u64 = classes.iter().map(|c| c.1.2).sum();
+    tracing::info!(
+        "P0 refresh census/frame: empty={:.0} dirty={:.0} unique_shadows={unique_shadows}",
+        total_empty as f64 / frames,
+        total_dirty as f64 / frames
+    );
+    let bucket_name = |b: u8| match b {
+        0 => "<64K",
+        1 => "64K-1M",
+        2 => "1M-16M",
+        _ => ">=16M",
+    };
+    let watch_name = |w: u8| match w {
+        0 => "unk",
+        1 => "ww",
+        2 => "unw",
+        3 => "grd",
+        _ => "oth",
+    };
+    for ((win, card, w, b), (e, eb, d, db)) in classes.into_iter().take(12) {
+        tracing::info!(
+            "  P0 refresh class: kind={} loc={} watch={} size={} empty={:.0}/f ({:.1} MB/f) dirty={:.0}/f ({:.1} MB/f)",
+            if win { "win" } else { "buf" },
+            if card { "card" } else { "pc" },
+            watch_name(w),
+            bucket_name(b),
+            e as f64 / frames,
+            eb as f64 / 1e6 / frames,
+            d as f64 / frames,
+            db as f64 / 1e6 / frames,
+        );
+    }
+    let mut shadows: Vec<_> = st.by_shadow.into_iter().collect();
+    shadows.sort_by_key(|&(_, (e, _, _, _, _))| std::cmp::Reverse(e));
+    for ((start, len), (e, d, win, card, w)) in shadows.into_iter().take(10) {
+        tracing::info!(
+            "  P0 refresh top shadow: {start:#x}+{len:#x} ({:.2} MB) kind={} loc={} watch={} empty={:.1}/f dirty={:.1}/f",
+            len as f64 / 1e6,
+            if win { "win" } else { "buf" },
+            if card { "card" } else { "pc" },
+            watch_name(w),
+            e as f64 / frames,
+            d as f64 / frames,
+        );
+    }
+}
+
 /// Counts into [`SPLIT`], or [`SEND_SPLIT`].
 struct Split(std::cell::Cell<std::time::Instant>, &'static [std::sync::atomic::AtomicU64; 16]);
 
@@ -10155,11 +10308,18 @@ impl Batch {
         const FEW: usize = 256;
         let mut spans = spans;
         let many = spans.len() > FEW;
+        let p0 = crate::indirect::merge::p0_census();
         if !many {
             let all = spans.len();
             {
                 let j = crate::watch::read_journal();
-                spans.retain(|(shadow, from, to)| !shadow.nothing_new_in(&j, *from, *to - *from));
+                spans.retain(|(shadow, from, to)| {
+                    let empty = shadow.nothing_new_in(&j, *from, *to - *from);
+                    if p0 {
+                        p0_note_refresh(shadow, *from, *to, empty);
+                    }
+                    !empty
+                });
             }
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
         }
@@ -10181,7 +10341,11 @@ impl Batch {
                 if many {
                     let j = crate::watch::read_journal();
                     for (offset, (shadow, from, to)) in spans[start..end].iter().enumerate() {
-                        if shadow.nothing_new_in(&j, *from, *to - *from) {
+                        let empty = shadow.nothing_new_in(&j, *from, *to - *from);
+                        if p0 {
+                            p0_note_refresh(shadow, *from, *to, empty);
+                        }
+                        if empty {
                             skipped += 1;
                         } else {
                             need[need_len] = start + offset;
@@ -10321,12 +10485,19 @@ impl Batch {
         // once a frame: on the threads, below.)
         const FEW: usize = 256;
         let light = crate::watch::light();
+        let p0 = crate::indirect::merge::p0_census();
         if light && self.refreshes.len() <= FEW {
             let started = std::time::Instant::now();
             let all = self.refreshes.len();
             {
                 let j = crate::watch::read_journal();
-                self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new_in(&j, *from, *to - *from));
+                self.refreshes.retain(|(shadow, from, to)| {
+                    let empty = shadow.nothing_new_in(&j, *from, *to - *from);
+                    if p0 {
+                        p0_note_refresh(shadow, *from, *to, empty);
+                    }
+                    !empty
+                });
             }
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
@@ -10376,7 +10547,11 @@ impl Batch {
                         if many {
                             let j = crate::watch::read_journal();
                             for (offset, (shadow, from, to)) in refreshes[start..end].iter().enumerate() {
-                                if shadow.nothing_new_in(&j, *from, *to - *from) {
+                                let empty = shadow.nothing_new_in(&j, *from, *to - *from);
+                                if p0 {
+                                    p0_note_refresh(shadow, *from, *to, empty);
+                                }
+                                if empty {
                                     skipped += 1;
                                 } else {
                                     need[need_len] = start + offset;
@@ -11100,6 +11275,7 @@ impl Meter {
             "indirect mesh dispatches: the largest group count asked for {mesh_largest} (run: at most 65535), {mesh_groups:.0} groups asked per frame; {refused:.2} indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one {biggest} (0: under 2^22)"
         );
         crate::indirect::merge::line(frames);
+        p0_refresh_line(frames);
         crate::shadow::exact_line(frames);
         crate::descriptor::sync_line(frames);
         late_line(frames);

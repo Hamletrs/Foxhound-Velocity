@@ -3446,6 +3446,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         let call = |calls, at| merge::Call {
             calls,
             rebinds: [0; 2],
+            detail: [0; 6],
             kind: 2,
             pipeline: 1,
             single: true,

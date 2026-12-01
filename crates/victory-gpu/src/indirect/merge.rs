@@ -52,6 +52,20 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_MERGE").is_some_and(|v| v == "1"))
 }
 
+/// Whether the P0 low-overhead attribution census is active (`VICTORY_P0_CENSUS=1`).
+pub(crate) fn p0_census() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_P0_CENSUS").is_some_and(|v| v == "1"))
+}
+
+/// Fine-grained rebind counter indices tracked in `State::rebind_detail`.
+pub(crate) const REBIND_CONSTANTS: usize = 0;
+pub(crate) const REBIND_TABLES: usize = 1;
+pub(crate) const REBIND_VIEWS: usize = 2;
+pub(crate) const REBIND_VB_IB: usize = 3;
+pub(crate) const REBIND_HEAPS: usize = 4;
+pub(crate) const REBIND_PIPELINE: usize = 5;
+
 /// An indirect execution as the joining weighs it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Call {
@@ -60,6 +74,8 @@ pub(crate) struct Call {
     /// The title's changes of the binding before it, of root constants and
     /// of the rest ([`crate::draw::State::rebinds`]).
     pub(crate) rebinds: [u64; 2],
+    /// Detailed per-category rebind counters for P0 attribution.
+    pub(crate) detail: [u64; 6],
     /// PC numbering: 0 draw, 1 indexed draw, 2 dispatch, 10 mesh dispatch.
     pub(crate) kind: u32,
     /// The host pipeline (its object's address).
@@ -101,6 +117,7 @@ pub(crate) struct Run {
     /// list's epoch, after the last execution.
     pub(crate) calls: u64,
     pub(crate) rebinds: [u64; 2],
+    pub(crate) detail: [u64; 6],
     pub(crate) epoch: u64,
     /// The last execution's binding left the epoch where it found it.
     pub(crate) settled: bool,
@@ -120,6 +137,7 @@ impl Run {
             records: 1,
             calls: call.calls,
             rebinds: call.rebinds,
+            detail: call.detail,
             epoch,
             settled: epoch == call.epoch,
         }
@@ -132,6 +150,7 @@ impl Run {
         self.records += 1;
         self.calls = call.calls;
         self.rebinds = call.rebinds;
+        self.detail = call.detail;
         self.settled = epoch == call.epoch;
         self.epoch = epoch;
     }
@@ -234,6 +253,132 @@ pub(crate) fn count(verdict: Verdict, joined: bool) {
     }
 }
 
+/// P0 census counters for indirect binding breakdown and merge simulations.
+/// 0: only_const, 1: only_tables, 2: only_views, 3: tables_const,
+/// 4: views_const, 5: tables_views, 6: tables_views_const, 7: vb_ib, 8: heaps_pipe,
+/// 9: sim_const, 10: sim_tables_contig, 11: sim_tables_repack,
+/// 12: sim_tables_views_contig, 13: sim_tables_views_repack,
+/// 14: blocked_unsettled_after_binding, 15: blocked_apart_after_binding.
+static P0_COUNTS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+
+#[derive(Default)]
+struct FamilyStat {
+    total: u64,
+    same_pipe: u64,
+    tables_only: u64,
+    views_involved: u64,
+    sim_tables_repack: u64,
+    sim_tv_repack: u64,
+    unsettled_blocked: u64,
+    layout: String,
+}
+
+static P0_FAMILIES: std::sync::Mutex<Option<std::collections::HashMap<(u32, String), FamilyStat>>> =
+    std::sync::Mutex::new(None);
+
+/// Records P0 indirect binding attribution and offline grouping simulation.
+pub(crate) fn record_p0(
+    run: Option<&Run>,
+    call: &Call,
+    verdict: Verdict,
+    pipeline_name: &str,
+    layout_fn: impl FnOnce() -> String,
+) {
+    if !p0_census() {
+        return;
+    }
+    let mut same_pipe = false;
+    let mut tables_only = false;
+    let mut views_involved = false;
+    let mut sim_t_repack = false;
+    let mut sim_tv_repack = false;
+    let mut unsettled_blocked = false;
+
+    if let Some(run) = run
+        && call.calls == run.calls
+        && call.single
+        && run.single
+        && !call.alone
+        && !run.alone
+        && call.kind == run.kind
+        && call.pipeline == run.pipeline
+        && !call.clamped
+    {
+        same_pipe = true;
+        let c = call.detail[REBIND_CONSTANTS] != run.detail[REBIND_CONSTANTS];
+        let t = call.detail[REBIND_TABLES] != run.detail[REBIND_TABLES];
+        let v = call.detail[REBIND_VIEWS] != run.detail[REBIND_VIEWS];
+        let vi = call.detail[REBIND_VB_IB] != run.detail[REBIND_VB_IB];
+        let hp = call.detail[REBIND_HEAPS] != run.detail[REBIND_HEAPS]
+            || call.detail[REBIND_PIPELINE] != run.detail[REBIND_PIPELINE];
+        if matches!(verdict, Verdict::Rebound | Verdict::Constants) {
+            let bucket = if hp {
+                8
+            } else if vi {
+                7
+            } else {
+                match (t, v, c) {
+                    (false, false, true) => 0,
+                    (true, false, false) => 1,
+                    (false, true, false) => 2,
+                    (true, false, true) => 3,
+                    (false, true, true) => 4,
+                    (true, true, false) => 5,
+                    (true, true, true) => 6,
+                    (false, false, false) => 8,
+                }
+            };
+            P0_COUNTS[bucket].fetch_add(1, Ordering::Relaxed);
+        }
+        tables_only = t && !v && !vi && !hp;
+        views_involved = v && !vi && !hp;
+        let settled_ok = run.settled && call.epoch == run.epoch;
+        let contig = call.buffer == run.buffer && call.step == run.step && call.at == run.next();
+        if !vi && !hp {
+            if !settled_ok {
+                unsettled_blocked = true;
+                P0_COUNTS[14].fetch_add(1, Ordering::Relaxed);
+            } else {
+                if !contig {
+                    P0_COUNTS[15].fetch_add(1, Ordering::Relaxed);
+                }
+                if !t && !v && contig {
+                    P0_COUNTS[9].fetch_add(1, Ordering::Relaxed);
+                }
+                if !v {
+                    sim_t_repack = true;
+                    P0_COUNTS[11].fetch_add(1, Ordering::Relaxed);
+                    if contig {
+                        P0_COUNTS[10].fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                sim_tv_repack = true;
+                P0_COUNTS[13].fetch_add(1, Ordering::Relaxed);
+                if contig {
+                    P0_COUNTS[12].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+    let mut map = P0_FAMILIES.lock().unwrap_or_else(|e| e.into_inner());
+    let map = map.get_or_insert_with(Default::default);
+    if map.len() < 256 || map.contains_key(&(call.kind, pipeline_name.to_owned())) {
+        let entry = map
+            .entry((call.kind, pipeline_name.to_owned()))
+            .or_insert_with(|| FamilyStat {
+                layout: layout_fn(),
+                ..Default::default()
+            });
+        entry.total += 1;
+        entry.same_pipe += u64::from(same_pipe);
+        entry.tables_only += u64::from(tables_only);
+        entry.views_involved += u64::from(views_involved);
+        entry.sim_tables_repack += u64::from(sim_t_repack);
+        entry.sim_tv_repack += u64::from(sim_tv_repack);
+        entry.unsettled_blocked += u64::from(unsettled_blocked);
+    }
+}
+
 /// The frame line of the joining: per frame of the last `frames`.
 pub(crate) fn line(frames: f64) {
     let [joins, first, between, counted, alone, differs, clamped, rebound, constants, unsettled, apart, joined] =
@@ -251,6 +396,36 @@ pub(crate) fn line(frames: f64) {
          root constants only, {unsettled:.0} after a binding that changed the list, {apart:.0} with their record apart",
         if on() { "on" } else { "off" }
     );
+    if p0_census() {
+        let p = std::array::from_fn::<f64, 16, _>(|i| P0_COUNTS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+        tracing::info!(
+            "P0 indirect rebinds/frame: const_only={:.0}, tables_only={:.0}, views_only={:.0}, tables+const={:.0}, \
+             views+const={:.0}, tables+views={:.0}, tables+views+const={:.0}, vb_ib={:.0}, heaps_pipe={:.0} | \
+             sim_join: const={:.0}, tables_contig={:.0}, tables_repack={:.0}, tv_contig={:.0}, tv_repack={:.0} | \
+             next_blocker: unsettled={:.0}, apart={:.0}",
+            p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8],
+            p[9], p[10], p[11], p[12], p[13], p[14], p[15]
+        );
+        let taken = P0_FAMILIES.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(map) = taken {
+            let mut rows: Vec<_> = map.into_iter().collect();
+            rows.sort_by_key(|(_, s)| std::cmp::Reverse(s.total));
+            for ((kind, name), s) in rows.into_iter().take(15) {
+                tracing::info!(
+                    "  P0 indirect family: kind={kind} total={:.1}/f same_pipe={:.1}/f tables_only={:.1}/f \
+                     views={:.1}/f sim_t={:.1}/f sim_tv={:.1}/f unsettled={:.1}/f [{}] {name}",
+                    s.total as f64 / frames,
+                    s.same_pipe as f64 / frames,
+                    s.tables_only as f64 / frames,
+                    s.views_involved as f64 / frames,
+                    s.sim_tables_repack as f64 / frames,
+                    s.sim_tv_repack as f64 / frames,
+                    s.unsettled_blocked as f64 / frames,
+                    s.layout
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -266,6 +441,7 @@ mod tests {
         Call {
             calls,
             rebinds: [2, 5],
+            detail: [2, 1, 1, 1, 1, 1],
             kind: DISPATCH,
             pipeline: 0x5000,
             single: true,

@@ -678,6 +678,8 @@ pub(crate) struct State {
     recording: u64,
     /// See [`State::rebinds`].
     rebinds: [u64; 2],
+    /// Detailed per-category rebind counters for P0 census.
+    rebind_detail: [u64; 6],
 }
 
 impl Drop for State {
@@ -1531,6 +1533,7 @@ impl State {
         self.tables_gone = false;
         self.recording = 0;
         self.rebinds = [0; 2];
+        self.rebind_detail = [0; 6];
     }
 
     /// The title's topology; console-only ones become host lists (see
@@ -1554,7 +1557,8 @@ impl State {
     }
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
-        self.rebound(OTHERS, self.pipeline != pipeline as usize);
+        let changed = self.pipeline != pipeline as usize;
+        self.rebound_detail(OTHERS, crate::indirect::merge::REBIND_PIPELINE, changed);
         self.pipeline = pipeline as usize;
     }
 
@@ -1566,13 +1570,15 @@ impl State {
                 self.heaps[usize::from(samplers)] = h as usize;
             }
         }
-        self.rebound(OTHERS, was != self.heaps);
+        self.rebound_detail(OTHERS, crate::indirect::merge::REBIND_HEAPS, was != self.heaps);
     }
 
     /// The title changed (`changed`) what the next draw or dispatch binds:
     /// root constants ([`CONSTANTS`]) or the rest ([`OTHERS`]).
-    fn rebound(&mut self, what: usize, changed: bool) {
-        self.rebinds[what] += u64::from(changed);
+    fn rebound_detail(&mut self, what: usize, detail: usize, changed: bool) {
+        let inc = u64::from(changed);
+        self.rebinds[what] += inc;
+        self.rebind_detail[detail] += inc;
     }
 
     /// The times the title changed what the next draw or dispatch binds:
@@ -1593,12 +1599,12 @@ impl State {
 
     pub(crate) fn set_table(&mut self, compute: bool, slot: u32, handle: u64) {
         let changed = set(self.roots(compute), slot, Root::Table(handle));
-        self.rebound(OTHERS, changed);
+        self.rebound_detail(OTHERS, crate::indirect::merge::REBIND_TABLES, changed);
     }
 
     pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64) {
         let changed = set(self.roots(compute), slot, Root::View(address));
-        self.rebound(OTHERS, changed);
+        self.rebound_detail(OTHERS, crate::indirect::merge::REBIND_VIEWS, changed);
     }
 
     pub(crate) fn set_constants(&mut self, compute: bool, slot: u32, values: &[u32], offset: u32) {
@@ -1617,7 +1623,7 @@ impl State {
             changed |= c[offset as usize..end] != *values;
             c[offset as usize..end].copy_from_slice(values);
         }
-        self.rebound(CONSTANTS, changed);
+        self.rebound_detail(CONSTANTS, crate::indirect::merge::REBIND_CONSTANTS, changed);
     }
 
     pub(crate) fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
@@ -1628,7 +1634,7 @@ impl State {
                 *slot = *v;
             }
         }
-        self.rebound(OTHERS, changed);
+        self.rebound_detail(OTHERS, crate::indirect::merge::REBIND_VB_IB, changed);
     }
 
     pub(crate) fn clear_vertex_buffers(&mut self, start: u32, count: u32) {
@@ -1637,12 +1643,12 @@ impl State {
             changed |= *slot != VertexView::default();
             *slot = VertexView::default();
         }
-        self.rebound(OTHERS, changed);
+        self.rebound_detail(OTHERS, crate::indirect::merge::REBIND_VB_IB, changed);
     }
 
     pub(crate) fn set_index_buffer(&mut self, view: Option<&IndexView>) {
         let index = view.copied().unwrap_or_default();
-        self.rebound(OTHERS, self.index != index);
+        self.rebound_detail(OTHERS, crate::indirect::merge::REBIND_VB_IB, self.index != index);
         self.index = index;
     }
 
@@ -5604,6 +5610,7 @@ impl State {
         let call = merge::Call {
             calls: list.title_calls(),
             rebinds: self.rebinds(),
+            detail: self.rebind_detail,
             kind,
             pipeline: p.pso.as_raw() as usize,
             single: max == 1 && count.is_none(),
@@ -5619,6 +5626,16 @@ impl State {
         let joined = {
             let mut run = list.indirect_run();
             verdict = merge::verdict(run.as_ref().map(|(r, _)| r), &call);
+            if merge::p0_census() {
+                merge::record_p0(run.as_ref().map(|(r, _)| r), &call, verdict, &p.name, || {
+                    let ud: u32 = p.stages.iter().filter_map(|s| s.user_data.map(|(_, d)| d)).sum();
+                    let cbv: usize = p.stages.iter().map(|s| s.root_cbvs.len()).sum();
+                    let srv: usize = p.stages.iter().map(|s| s.root_srvs.len()).sum();
+                    let uav: usize = p.stages.iter().map(|s| s.root_uavs.len()).sum();
+                    let tbl: usize = p.stages.iter().map(|s| s.translated().tables.groups.len()).sum();
+                    format!("ud={ud} tbl={tbl} cbv={cbv} srv={srv} uav={uav}")
+                });
+            }
             // One record more for the execution held back, recorded with a
             // signature of the run's step; this one's binding would be the
             // same as the run's.

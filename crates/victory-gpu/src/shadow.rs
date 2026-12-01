@@ -3759,6 +3759,19 @@ impl Shadow {
     }
 
     /// The title memory the copy is of: its start and length.
+    /// Classifies this shadow for P0 refresh attribution:
+    /// `(is_window, is_card, watched_mode, size_bucket)` where
+    /// `size_bucket`: 0=<64K, 1=64K..1M, 2=1M..16M, 3=>=16M.
+    pub(crate) fn p0_class(&self) -> (bool, bool, u8, u8) {
+        let bucket = match self.len {
+            0..65_536 => 0,
+            65_536..1_048_576 => 1,
+            1_048_576..16_777_216 => 2,
+            _ => 3,
+        };
+        (self.window, self.card.is_some(), self.watched.load(Ordering::Relaxed), bucket)
+    }
+
     pub(crate) fn span(&self) -> (u64, u64) {
         (self.start, self.len)
     }
