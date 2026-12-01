@@ -23,6 +23,11 @@ pub(crate) const JOBS: u32 = 256;
 pub(crate) const TABLE: u64 = 16 + 16 * JOBS as u64;
 /// The bytes of a clamped record's place in the scratch buffer.
 pub(crate) const SLOT: u32 = 32;
+/// Per-batch scratch size when `VICTORY_INDIRECT_DATA_MERGE=1` packs per-draw
+/// root constants/views ahead of clamped indirect arguments (256 * 192 = 48 KiB).
+pub(crate) const DATA_BATCH_BYTES: u32 = JOBS * 192;
+/// Per-batch upload payload size for per-draw root arguments (40 KiB = 10,240 dwords).
+pub(crate) const DATA_PAYLOAD_BYTES: u64 = JOBS as u64 * 160;
 /// The source buffers a pass can read.
 pub(crate) const SOURCES: usize = 4;
 /// The most executions charged by one job: the most a record costs (2^26)
@@ -179,6 +184,161 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
 }
 "#;
 
+/// Extended batched clamp + per-record root payload packer for
+/// `VICTORY_INDIRECT_DATA_MERGE=1`. Identical clamping and budget accounting
+/// to [`SOURCE`], plus copies `job.w & 0xFF` dwords from `payload` at
+/// `(job.w >> 8) * 4` directly ahead of the clamped indirect arguments at `job.z`.
+pub(crate) const SOURCE_DATA: &str = r#"
+#define RS "SRV(t0), SRV(t1), SRV(t2), SRV(t3), SRV(t4), SRV(t5), UAV(u0), UAV(u1)"
+ByteAddressBuffer src0 : register(t0);
+ByteAddressBuffer src1 : register(t1);
+ByteAddressBuffer src2 : register(t2);
+ByteAddressBuffer src3 : register(t3);
+ByteAddressBuffer jobs : register(t4);
+ByteAddressBuffer payload : register(t5);
+RWByteAddressBuffer dst_args : register(u0);
+RWByteAddressBuffer budget : register(u1);
+static const uint BUDGET = 1u << 27;
+static const uint GROUPS = 1u << 20;
+groupshared uint costs[64];
+groupshared uint fits[64];
+groupshared uint largest_asked;
+groupshared uint all_asked;
+uint load(uint source, uint at) {
+    if (source == 0) return src0.Load(at);
+    if (source == 1) return src1.Load(at);
+    if (source == 2) return src2.Load(at);
+    return src3.Load(at);
+}
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+    uint count = jobs.Load(0);
+    bool active = id.x < count;
+    uint4 job = uint4(0, 0, 0, 0);
+    uint record[5] = {0, 0, 0, 0, 0};
+    uint cost = 0;
+    uint asked = 0;
+    uint kind = 0;
+    uint words = 0;
+    if (gi == 0) {
+        largest_asked = 0;
+        all_asked = 0;
+    }
+    if (active) {
+        job = jobs.Load4(16 + id.x * 16);
+        kind = (job.x >> 4) & 15;
+        words = min((job.x >> 8) & 15, 5);
+        for (uint w = 0; w < words; w++) {
+            record[w] = load(job.x & 3, job.y + w * 4);
+        }
+        if (kind <= 1) {
+            if (record[0] >= 1u << 23) {
+                record[0] = 0;
+                record[1] = 0;
+            }
+            record[1] = min(record[1], (1u << 26) / max(record[0], 1u));
+            cost = record[0] * record[1];
+        } else if (kind == 2) {
+            uint3 g = uint3(record[0], record[1], record[2]);
+            g = min(g, uint3(g.x <= WIDEST ? WIDEST : 65535u, 65535u, 65535u));
+            if ((g.y != 0 && g.x > GROUPS / g.y) || (g.z != 0 && g.x * g.y > GROUPS / g.z)) {
+                g = uint3(0, 0, 0);
+            }
+            cost = g.x * g.y * g.z * 64u;
+            record[0] = g.x;
+            record[1] = g.y;
+            record[2] = g.z;
+        } else {
+            if (record[0] > 65535u) {
+                record[0] = 0;
+                record[1] = 0;
+                record[2] = 0;
+            }
+            asked = record[0];
+            record[1] = min(record[1], 1u);
+            record[2] = min(record[2], 1u);
+            cost = record[0] * record[1] * record[2] * 128u;
+        }
+        cost *= job.x >> 16;
+    }
+    costs[gi] = cost;
+    GroupMemoryBarrierWithGroupSync();
+    if (active && kind > 2) {
+        uint was;
+        InterlockedMax(largest_asked, asked, was);
+        InterlockedAdd(all_asked, min(asked, 1u << 24), was);
+    }
+    uint first = id.x - gi;
+    uint n = count > first ? min(64u, count - first) : 0u;
+    if (gi == 0 && n > 0) {
+        uint before;
+        budget.InterlockedOr(0, 0, before);
+        [allow_uav_condition]
+        while (before < BUDGET) {
+            uint next = before;
+            for (uint j = 0; j < n; j++) {
+                uint c = costs[j];
+                if (c > 0 && next < BUDGET) {
+                    next = (BUDGET - next < c) ? (REST ? BUDGET : next) : (next + c);
+                }
+            }
+            if (next == before) break;
+            uint prev;
+            budget.InterlockedCompareExchange(0, before, next, prev);
+            if (prev == before) break;
+            before = prev;
+        }
+        uint at = before;
+        uint refused = 0;
+        uint biggest = 0;
+        for (uint k = 0; k < n; k++) {
+            uint c = costs[k];
+            uint fit = 1;
+            if (c > 0) {
+                fit = (at < BUDGET && BUDGET - at >= c) ? 1u : 0u;
+                at = (at >= BUDGET || BUDGET - at < c) ? (REST ? BUDGET : at) : (at + c);
+                refused += 1 - fit;
+                biggest = max(biggest, c);
+            }
+            fits[k] = fit;
+        }
+        uint told;
+        if (refused > 0) {
+            budget.InterlockedAdd(12, refused, told);
+        }
+        if (biggest >= (1u << 22)) {
+            budget.InterlockedMax(16, biggest, told);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (gi == 0 && n > 0 && all_asked > 0) {
+        uint was;
+        budget.InterlockedMax(4, largest_asked, was);
+        budget.InterlockedAdd(8, all_asked, was);
+    }
+    if (!active) {
+        return;
+    }
+    if (fits[gi] == 0) {
+        record[0] = 0;
+        record[1] = 0;
+        if (kind > 1) {
+            record[2] = 0;
+        }
+    }
+    uint p_words = job.w & 0xFFu;
+    uint p_off = (job.w >> 8) * 4u;
+    for (uint p = 0; p < p_words; p++) {
+        dst_args.Store(job.z + p * 4u, payload.Load(p_off + p * 4u));
+    }
+    uint arg_at = job.z + p_words * 4u;
+    for (uint s = 0; s < words; s++) {
+        dst_args.Store(arg_at + s * 4u, record[s]);
+    }
+}
+"#;
+
 /// The words of a record of `kind` (PC argument numbering).
 pub(crate) fn words(kind: u32) -> Option<u32> {
     super::min_stride(kind).map(|bytes| bytes / 4)
@@ -197,13 +357,23 @@ pub(crate) struct Table {
     at: usize,
     /// The place of the first clamped record in the scratch buffer.
     base: u32,
+    /// Byte cursor inside `[base, base + capacity)`.
+    cursor: u32,
+    /// Byte capacity of this batch inside `scratch`.
+    capacity: u32,
+    /// Optional mapped upload buffer for per-record root payloads (`0` = none).
+    payload_at: usize,
+    /// Dwords written to `payload_at` so far.
+    payload_words: u32,
+    /// Capacity of `payload_at` in dwords.
+    payload_cap_words: u32,
     /// The host copies it can read, by number ([`crate::shadow::Shadow::id`];
     /// 0: none).
     sources: [u64; SOURCES],
     /// How many executions each job is charged for so far.
     times: Vec<u32>,
-    /// The job of a record (source, offset, kind).
-    known: std::collections::HashMap<(u32, u32, u32), u32>,
+    /// The `(job_index, dst_byte_offset)` of a deduplicated plain record `(source, offset, kind)`.
+    known: std::collections::HashMap<(u32, u32, u32), (u32, u32)>,
 }
 
 impl Table {
@@ -216,7 +386,131 @@ impl Table {
     pub(crate) unsafe fn new(at: *mut u8, base: u32, sources: [u64; SOURCES]) -> Table {
         // SAFETY: the caller's.
         unsafe { at.cast::<u32>().write_volatile(0) };
-        Table { at: at as usize, base, sources, ..Table::default() }
+        Table {
+            at: at as usize,
+            base,
+            cursor: 0,
+            capacity: JOBS * SLOT,
+            payload_at: 0,
+            payload_words: 0,
+            payload_cap_words: 0,
+            sources,
+            ..Table::default()
+        }
+    }
+
+    /// A table at `at` with an accompanying upload payload buffer for
+    /// `VICTORY_INDIRECT_DATA_MERGE=1`.
+    ///
+    /// # Safety
+    /// `at` is [`TABLE`] bytes and `payload_at` is `payload_cap_words * 4` bytes
+    /// of 4-byte aligned mapped upload memory alive until the list is reset.
+    pub(crate) unsafe fn new_data(
+        at: *mut u8,
+        base: u32,
+        capacity: u32,
+        sources: [u64; SOURCES],
+        payload_at: *mut u8,
+        payload_cap_words: u32,
+    ) -> Table {
+        // SAFETY: the caller's.
+        unsafe { at.cast::<u32>().write_volatile(0) };
+        Table {
+            at: at as usize,
+            base,
+            cursor: 0,
+            capacity,
+            payload_at: payload_at as usize,
+            payload_words: 0,
+            payload_cap_words,
+            sources,
+            ..Table::default()
+        }
+    }
+
+    /// Next byte offset in `scratch` where a freshly appended record will land.
+    #[inline]
+    pub(crate) fn next_dst(&self) -> u64 {
+        u64::from(self.base + self.cursor)
+    }
+
+    /// Whether `place_data` will succeed for a record of `(id, offset, kind)`
+    /// with total `stride` bytes and `payload_dwords` dwords of root data.
+    pub(crate) fn can_place_data(
+        &self,
+        id: u64,
+        offset: u64,
+        kind: u32,
+        stride: u32,
+        payload_dwords: u32,
+    ) -> bool {
+        if self.payload_at == 0 || !self.sources.contains(&id) {
+            return false;
+        }
+        let Some(off) = u32::try_from(offset).ok().filter(|o| o.is_multiple_of(4)) else {
+            return false;
+        };
+        let Some(w) = words(kind) else {
+            return false;
+        };
+        if off.checked_add(w * 4).is_none() {
+            return false;
+        }
+        stride.is_multiple_of(8)
+            && stride >= (payload_dwords + w) * 4
+            && payload_dwords <= 255
+            && (self.times.len() as u32) < JOBS
+            && self.cursor.checked_add(stride).is_some_and(|end| end <= self.capacity)
+            && self
+                .payload_words
+                .checked_add(payload_dwords)
+                .is_some_and(|end| end <= self.payload_cap_words)
+    }
+
+    /// Appends a non-deduplicated record with `payload` root dwords followed by
+    /// the clamped indirect arguments of `(id, offset, kind)` at `self.next_dst()`,
+    /// advancing the cursor by `stride` bytes (8-byte aligned).
+    pub(crate) fn place_data(
+        &mut self,
+        id: u64,
+        offset: u64,
+        kind: u32,
+        stride: u32,
+        payload: &[u32],
+    ) -> Option<u64> {
+        let p_words = u32::try_from(payload.len()).ok()?;
+        if !self.can_place_data(id, offset, kind, stride, p_words) {
+            return None;
+        }
+        let source = self.sources.iter().position(|&s| s == id)? as u32;
+        let offset = u32::try_from(offset).ok()?;
+        let i = self.times.len() as u32;
+        let dst = self.base + self.cursor;
+        let p_off = self.payload_words;
+        if p_words > 0 {
+            // SAFETY: bounds checked by `can_place_data`; mapped upload memory owned by this list.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    payload.as_ptr(),
+                    (self.payload_at as *mut u32).add(p_off as usize),
+                    payload.len(),
+                );
+            }
+        }
+        self.times.push(1);
+        self.cursor += stride;
+        self.payload_words += p_words;
+        let table = self.at as *mut u32;
+        // SAFETY: inside the table: fewer than [`JOBS`] jobs before it.
+        unsafe {
+            let to = table.add(4 + 4 * i as usize);
+            to.write_volatile(job(source, kind, 1));
+            to.add(1).write_volatile(offset);
+            to.add(2).write_volatile(dst);
+            to.add(3).write_volatile((p_off << 8) | p_words);
+            table.write_volatile(i + 1);
+        }
+        Some(u64::from(dst))
     }
 
     /// The place in the scratch buffer of the record of `kind` at `offset`
@@ -229,31 +523,32 @@ impl Table {
         offset.checked_add(words(kind)? * 4)?;
         let key = (source, offset, kind);
         let table = self.at as *mut u32;
-        let place = |i: u32| u64::from(self.base + i * SLOT);
-        if let Some(&i) = self.known.get(&key)
+        if let Some(&(i, dst)) = self.known.get(&key)
             && self.times[i as usize] < TIMES
         {
             self.times[i as usize] += 1;
             // SAFETY: the job's own word of the table ([`Table::new`]).
             unsafe { table.add(4 + 4 * i as usize).write_volatile(job(source, kind, self.times[i as usize])) };
-            return Some(place(i));
+            return Some(u64::from(dst));
         }
         let i = self.times.len() as u32;
-        if i == JOBS {
+        if i == JOBS || self.cursor.checked_add(SLOT).is_none_or(|end| end > self.capacity) {
             return None;
         }
+        let dst = self.base + self.cursor;
+        self.cursor += SLOT;
         self.times.push(1);
-        self.known.insert(key, i);
+        self.known.insert(key, (i, dst));
         // SAFETY: inside the table: fewer than [`JOBS`] jobs before it.
         unsafe {
             let to = table.add(4 + 4 * i as usize);
             to.write_volatile(job(source, kind, 1));
             to.add(1).write_volatile(offset);
-            to.add(2).write_volatile(self.base + i * SLOT);
+            to.add(2).write_volatile(dst);
             to.add(3).write_volatile(0);
             table.write_volatile(i + 1);
         }
-        Some(place(i))
+        Some(u64::from(dst))
     }
 }
 
@@ -292,6 +587,41 @@ pub(super) fn record(
         l.Dispatch(JOBS.div_ceil(64), 1, 1);
         // Nothing else the pass writes is read before the next full wait
         // (the budget, by the next pass): only the records have to be there.
+        l.ResourceBarrier(&[after]);
+    }
+}
+
+/// Like [`record`], for [`SOURCE_DATA`] with the per-record root `payload` SRV.
+pub(super) fn record_data(
+    c: &Clamp,
+    l: &ID3D12GraphicsCommandList,
+    (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
+    budget: u64,
+    sources: [u64; SOURCES],
+    jobs: u64,
+    payload: u64,
+) {
+    let after = transition(
+        dst,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+    );
+    // SAFETY: an open list; our root signature and pipeline; live buffers.
+    unsafe {
+        l.ResourceBarrier(&[
+            uav_barrier(),
+            transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+        ]);
+        l.SetComputeRootSignature(&c.root);
+        l.SetPipelineState(&c.pso);
+        for (i, source) in sources.into_iter().enumerate() {
+            l.SetComputeRootShaderResourceView(i as u32, source);
+        }
+        l.SetComputeRootShaderResourceView(SOURCES as u32, jobs);
+        l.SetComputeRootShaderResourceView(SOURCES as u32 + 1, payload);
+        l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 2, dst.GetGPUVirtualAddress());
+        l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 3, budget);
+        l.Dispatch(JOBS.div_ceil(64), 1, 1);
         l.ResourceBarrier(&[after]);
     }
 }

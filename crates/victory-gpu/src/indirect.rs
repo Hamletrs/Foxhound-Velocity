@@ -572,6 +572,23 @@ fn batch_clamp() -> Option<&'static Clamp> {
         .as_ref()
 }
 
+/// The data-merge batched clamp's pipeline ([`batch::SOURCE_DATA`]).
+fn batch_data_clamp() -> Option<&'static Clamp> {
+    static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
+    CLAMP
+        .get_or_init(|| {
+            let made = host().ok_or_else(windows::core::Error::empty).and_then(|h| make_from(&h.device, batch::SOURCE_DATA));
+            match made {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    tracing::warn!(error = %e, "no data-merge batched argument clamp: falling back to plain batched clamp");
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
 /// Opens a batch in `list` ([`batch`]): a pass that clamps the records of
 /// the executions recorded after it, of `source` (a host copy's number and
 /// buffer) and of the `recent` ones after it. The table to add them to,
@@ -583,10 +600,12 @@ pub(crate) fn open_batch(
     source: (u64, &ID3D12Resource),
     recent: &[(u64, ID3D12Resource)],
 ) -> Option<(batch::Table, ID3D12Resource)> {
-    let c = batch_clamp()?;
+    let use_data = merge::data_merge();
+    let data_c = if use_data { batch_data_clamp() } else { None };
+    let plain_c = if data_c.is_none() { Some(batch_clamp()?) } else { None };
     let budget = list.budget()?;
     let (jobs, at) = list.scratch(batch::TABLE)?;
-    let (dst, base, before) = list.batch_place()?;
+    let (dst, base, capacity, before) = list.batch_place()?;
     let gpu = |b: &ID3D12Resource| {
         // SAFETY: a live buffer.
         Some(unsafe { b.GetGPUVirtualAddress() }).filter(|at| at.is_multiple_of(4))
@@ -606,6 +625,26 @@ pub(crate) fn open_batch(
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
+    if let Some(c) = data_c
+        && let Some((payload_gpu, payload_at)) = list.scratch(batch::DATA_PAYLOAD_BYTES)
+    {
+        batch::record_data(c, &list.list, (&dst, before), budget, sources, jobs, payload_gpu);
+        // SAFETY: upload memory slices live until the list is reset.
+        return Some((
+            unsafe {
+                batch::Table::new_data(
+                    at,
+                    base,
+                    capacity,
+                    ids,
+                    payload_at,
+                    (batch::DATA_PAYLOAD_BYTES / 4) as u32,
+                )
+            },
+            dst,
+        ));
+    }
+    let c = plain_c.or_else(batch_clamp)?;
     batch::record(c, &list.list, (&dst, before), budget, sources, jobs);
     // SAFETY: the list's own upload memory of that many bytes, 256-byte
     // aligned, until it is reset.
@@ -3334,6 +3373,138 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         }
     }
 
+    /// End-to-end WARP GPU test for Phase 3 (`VICTORY_INDIRECT_DATA_MERGE=1`):
+    /// `batch::SOURCE_DATA` + `batch::Table::place_data` packs 4 records with
+    /// distinct per-record root SRVs and root constants ahead of GPU-clamped
+    /// indirect dispatch args, then a single `ExecuteIndirect(4)` executes all 4
+    /// with their own distinct bindings.
+    #[test]
+    fn warp_data_merge_packs_distinct_bindings_per_record() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        const DM_WORKER_CS: &str = r#"
+#define RS "RootConstants(num32BitConstants=2, b0), SRV(t0), UAV(u0)"
+cbuffer Params : register(b0) { uint slot; uint addend; };
+ByteAddressBuffer src : register(t0);
+RWByteAddressBuffer dst : register(u0);
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main() {
+    uint v = src.Load(0);
+    dst.Store(slot * 4u, v + addend);
+}
+"#;
+        let pass = make_from(&warp.device, batch::SOURCE_DATA).expect("SOURCE_DATA must compile on WARP");
+        let worker = make_from(&warp.device, DM_WORKER_CS).expect("DM_WORKER_CS must compile on WARP");
+
+        // Layout in ascending RootParameterIndex order:
+        // [8-byte CONSTANT(param 0, 2 dwords), 8-byte SRV(param 1), 12-byte DISPATCH] = 28 -> stride 32.
+        let arg_descs = [
+            D3D12_INDIRECT_ARGUMENT_DESC {
+                Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
+                Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
+                    Constant: D3D12_INDIRECT_ARGUMENT_DESC_0_1 {
+                        RootParameterIndex: 0,
+                        DestOffsetIn32BitValues: 0,
+                        Num32BitValuesToSet: 2,
+                    },
+                },
+            },
+            D3D12_INDIRECT_ARGUMENT_DESC {
+                Type: D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW,
+                Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
+                    ShaderResourceView: D3D12_INDIRECT_ARGUMENT_DESC_0_3 { RootParameterIndex: 1 },
+                },
+            },
+            D3D12_INDIRECT_ARGUMENT_DESC {
+                Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
+                ..Default::default()
+            },
+        ];
+        const STRIDE: u32 = 32;
+        let sig_desc = D3D12_COMMAND_SIGNATURE_DESC {
+            ByteStride: STRIDE,
+            NumArgumentDescs: arg_descs.len() as u32,
+            pArgumentDescs: arg_descs.as_ptr(),
+            NodeMask: 0,
+        };
+        let mut sig: Option<ID3D12CommandSignature> = None;
+        // SAFETY: valid argument descriptors matching `worker.root`.
+        unsafe {
+            warp.device
+                .CreateCommandSignature(&sig_desc, Some(&worker.root), &mut sig)
+                .expect("data-merge command signature must succeed on WARP");
+        }
+        let sig = sig.unwrap();
+
+        let (_src, src_ptr, src_gpu) = warp.shared_buffer(4096);
+        let (_budget, budget_ptr, budget_gpu) = warp.shared_buffer(256);
+        let (_table, table_ptr, table_gpu) = warp.shared_buffer(batch::TABLE);
+        let (_payload, payload_ptr, payload_gpu) = warp.shared_buffer(batch::DATA_PAYLOAD_BYTES);
+        let (_vals, vals_ptr, vals_gpu) = warp.shared_buffer(1024);
+        let (out_buf, out_ptr, out_gpu) = warp.shared_buffer(256);
+        let dst = warp.default_uav(u64::from(batch::DATA_BATCH_BYTES));
+
+        // 4 distinct dispatch records (1, 1, 1) at non-contiguous offsets, and 4 distinct SRV buffers (16-byte aligned).
+        // SAFETY: mapped buffers; GPU idle.
+        unsafe {
+            std::ptr::write_bytes(budget_ptr, 0, 256);
+            std::ptr::write_bytes(out_ptr, 0, 256);
+            for k in 0..4u32 {
+                let disp = src_ptr.add((k * 32) as usize).cast::<u32>();
+                disp.write_volatile(1);
+                disp.add(1).write_volatile(1);
+                disp.add(2).write_volatile(1);
+                vals_ptr.add((k * 16) as usize).cast::<u32>().write_volatile(100 * (k + 1));
+            }
+        }
+        batch::record_data(
+            &pass,
+            &warp.list,
+            (&dst, D3D12_RESOURCE_STATE_COMMON),
+            budget_gpu,
+            [src_gpu; 4],
+            table_gpu,
+            payload_gpu,
+        );
+        // SAFETY: mapped table & payload buffers alive until submit_and_wait finishes.
+        let mut table = unsafe {
+            batch::Table::new_data(
+                table_ptr,
+                0,
+                batch::DATA_BATCH_BYTES,
+                [1, 0, 0, 0],
+                payload_ptr,
+                (batch::DATA_PAYLOAD_BYTES / 4) as u32,
+            )
+        };
+        for k in 0..4u32 {
+            let srv_va = vals_gpu + u64::from(k * 16);
+            let addend = 7 * (k + 1);
+            let payload = [k, addend, srv_va as u32, (srv_va >> 32) as u32];
+            let at = table
+                .place_data(1, u64::from(k * 32), 2, STRIDE, &payload)
+                .expect("place_data must fit");
+            assert_eq!(at, u64::from(k * STRIDE));
+        }
+
+        // Single ExecuteIndirect(4) runs all 4 dispatches with distinct SRV + constants.
+        // SAFETY: open list, live resources & root signature.
+        unsafe {
+            warp.list.SetComputeRootSignature(&worker.root);
+            warp.list.SetPipelineState(&worker.pso);
+            warp.list.SetComputeRootUnorderedAccessView(2, out_gpu);
+            warp.list.ExecuteIndirect(&sig, 4, &dst, 0, None, 0);
+        }
+        let _keep = out_buf;
+        warp.submit_and_wait();
+
+        // SAFETY: GPU finished; read back 4 output u32s.
+        let got: Vec<u32> = (0..4).map(|k| unsafe { out_ptr.cast::<u32>().add(k).read_volatile() }).collect();
+        assert_eq!(got, vec![107, 214, 321, 428], "each record must see its own SRV and root constants");
+    }
+
     /// Two batches through a host list, twice (the second recording finds
     /// the scratch buffer as the first one's end left it): executions with
     /// nothing between them read what they asked for, of two source buffers,
@@ -3466,7 +3637,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                 if r == records.start {
                     *run = Some((
                         merge::Run::of(&call(calls, at), 0),
-                        Some(merge::Held { signature: one.clone(), buffer: scratch.clone() }),
+                        Some(merge::Held { signature: one.clone(), buffer: scratch.clone(), data_merge: false }),
                     ));
                     drop(run);
                     list.hold_indirect();

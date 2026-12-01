@@ -52,6 +52,15 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_MERGE").is_some_and(|v| v == "1"))
 }
 
+/// Phase 3 (P1 GPU) reversible opt-in: packs per-draw variable root bindings
+/// (root constants / table offsets, and direct root CBVs/SRVs) into multi-record
+/// `ExecuteIndirect` argument buffers via the batched clamp compute shader
+/// (`VICTORY_INDIRECT_DATA_MERGE=1`).
+pub(crate) fn data_merge() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_DATA_MERGE").is_some_and(|v| v == "1"))
+}
+
 /// Whether the P0 low-overhead attribution census is active (`VICTORY_P0_CENSUS=1`).
 pub(crate) fn p0_census() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -227,11 +236,21 @@ pub(crate) fn verdict(run: Option<&Run>, call: &Call) -> Verdict {
 pub(crate) struct Held {
     pub(crate) signature: ID3D12CommandSignature,
     pub(crate) buffer: ID3D12Resource,
+    /// True when `signature` updates per-record root arguments (`VICTORY_INDIRECT_DATA_MERGE=1`).
+    pub(crate) data_merge: bool,
 }
+
+/// `[runs_executed, total_draws_in_runs, calls_eliminated]` for `VICTORY_INDIRECT_DATA_MERGE=1`.
+static DATA_MERGED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 impl Held {
     /// Records the execution of `run`.
     pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList, run: &Run) {
+        if self.data_merge {
+            DATA_MERGED[0].fetch_add(1, Ordering::Relaxed);
+            DATA_MERGED[1].fetch_add(u64::from(run.records), Ordering::Relaxed);
+            DATA_MERGED[2].fetch_add(u64::from(run.records.saturating_sub(1)), Ordering::Relaxed);
+        }
         // SAFETY: an open list with the run's binding set (nothing was
         // recorded since: everything that records records this first); the
         // run's records are in `buffer`, which `self` holds; the signature
@@ -396,6 +415,13 @@ pub(crate) fn line(frames: f64) {
          root constants only, {unsettled:.0} after a binding that changed the list, {apart:.0} with their record apart",
         if on() { "on" } else { "off" }
     );
+    if data_merge() {
+        let [runs, draws, saved] = std::array::from_fn::<f64, 3, _>(|i| DATA_MERGED[i].swap(0, Ordering::Relaxed) as f64 / frames);
+        let avg = if runs > 0.0 { draws / runs } else { 0.0 };
+        tracing::info!(
+            "indirect data-merge per frame (VICTORY_INDIRECT_DATA_MERGE=1): {draws:.0} draws packed into {runs:.0} ExecuteIndirect runs (avg {avg:.2}/run, {saved:.0} ExecuteIndirect calls eliminated)"
+        );
+    }
     if p0_census() {
         let p = std::array::from_fn::<f64, 16, _>(|i| P0_COUNTS[i].swap(0, Ordering::Relaxed) as f64 / frames);
         tracing::info!(

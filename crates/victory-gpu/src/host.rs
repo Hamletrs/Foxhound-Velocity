@@ -1431,6 +1431,13 @@ mod tests {
 /// ([`HostList::batch_place`]).
 const BATCHES: u32 = 8;
 
+/// Global pool of 96 KiB indirect data-merge batch buffers returned on
+/// `HostList::reset()` so 1,300+ live lists do not each retain private VRAM.
+fn data_batch_pool() -> &'static Mutex<Vec<ID3D12Resource>> {
+    static POOL: OnceLock<Mutex<Vec<ID3D12Resource>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(Vec::new()))
+}
+
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
     allocator: ID3D12CommandAllocator,
@@ -1491,6 +1498,9 @@ pub(crate) struct HostList {
     indirect_run: Mutex<Option<(crate::indirect::merge::Run, Option<crate::indirect::merge::Held>)>>,
     /// Whether an execution is held back.
     holding: std::sync::atomic::AtomicBool,
+    /// Monotonic count of flushed data-merged `ExecuteIndirect` runs on this
+    /// list (so `State::bind` invalidates cached graphics root bindings).
+    data_merge_flushes: std::sync::atomic::AtomicU64,
     /// The upscaling (`crate::streamline`) recorded in the list, noted for
     /// the present after its submission; 0 for none.
     upscale: std::sync::atomic::AtomicU64,
@@ -5146,6 +5156,7 @@ impl Host {
                 title_calls: std::sync::atomic::AtomicU64::new(0),
                 indirect_run: Mutex::default(),
                 holding: std::sync::atomic::AtomicBool::new(false),
+                data_merge_flushes: std::sync::atomic::AtomicU64::new(0),
                 upscale: std::sync::atomic::AtomicU64::new(0),
                 hudless: std::sync::atomic::AtomicU64::new(0),
                 left_open: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
@@ -7991,6 +8002,18 @@ impl HostList {
         self.changed_something();
         self.holding.store(false, Ordering::Relaxed);
         *self.indirect_run.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if crate::indirect::merge::data_merge() {
+            let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
+            args.1 = 0;
+            if !args.0.is_empty() {
+                let mut pool = data_batch_pool().lock().unwrap_or_else(|e| e.into_inner());
+                for buf in args.0.drain(..) {
+                    if pool.len() < 256 {
+                        pool.push(buf);
+                    }
+                }
+            }
+        }
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
@@ -8093,8 +8116,17 @@ impl HostList {
             && let Some(held) = held.take()
         {
             self.holding.store(false, Ordering::Relaxed);
+            if held.data_merge {
+                self.data_merge_flushes.fetch_add(1, Ordering::Relaxed);
+            }
             held.record(&self.list, run);
         }
+    }
+
+    /// Monotonic count of flushed data-merged indirect executions on this list.
+    #[inline]
+    pub(crate) fn data_merge_flushes(&self) -> u64 {
+        self.data_merge_flushes.load(Ordering::Relaxed)
     }
 
     /// The list's run of indirect executions ([`crate::indirect::merge`]).
@@ -8977,28 +9009,49 @@ impl HostList {
     /// the list keeps from recording to recording, the batch's place in it
     /// and the state the buffer is in. Every batch of a recording has a place
     /// of its own: the executions before it may still read theirs.
-    pub(crate) fn batch_place(&self) -> Option<(ID3D12Resource, u32, D3D12_RESOURCE_STATES)> {
-        use crate::indirect::batch::{JOBS, SLOT};
+    pub(crate) fn batch_place(&self) -> Option<(ID3D12Resource, u32, u32, D3D12_RESOURCE_STATES)> {
+        use crate::indirect::batch::{DATA_BATCH_BYTES, JOBS, SLOT};
+        let dm = crate::indirect::merge::data_merge();
+        let (per_batch, per_buf) = if dm {
+            (DATA_BATCH_BYTES, 2u32)
+        } else {
+            (JOBS * SLOT, BATCHES)
+        };
         let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
-        let (buffer, i) = ((args.1 / BATCHES) as usize, args.1 % BATCHES);
+        let (buffer, i) = ((args.1 / per_buf) as usize, args.1 % per_buf);
         if buffer == args.0.len() {
-            let size = u64::from(BATCHES * JOBS * SLOT);
-            let made = host()?.uav_buffer(size)?;
-            name(&made, || format!("indirect batches {size:#x}"));
+            let made = if dm {
+                data_batch_pool()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .pop()
+            } else {
+                None
+            };
+            let made = match made {
+                Some(b) => b,
+                None => {
+                    let size = u64::from(per_buf) * u64::from(per_batch);
+                    let b = host()?.uav_buffer(size)?;
+                    name(&b, || format!("indirect batches {size:#x}"));
+                    b
+                }
+            };
             args.0.push(made);
         }
         args.1 += 1;
         // (Its first batch finds it as the recording before left it:
         // `batches_common`.)
         let state = if i == 0 { D3D12_RESOURCE_STATE_COMMON } else { D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT };
-        Some((args.0[buffer].clone(), i * JOBS * SLOT, state))
+        Some((args.0[buffer].clone(), i * per_batch, per_batch, state))
     }
 
     /// Before the list closes: the scratch buffers of the batched clamps go
     /// back to the common state, where the next recording expects them.
     fn batches_common(&self) {
+        let per_buf = if crate::indirect::merge::data_merge() { 2u32 } else { BATCHES };
         let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
-        let used = std::mem::take(&mut args.1).div_ceil(BATCHES) as usize;
+        let used = std::mem::take(&mut args.1).div_ceil(per_buf) as usize;
         let barriers: Vec<D3D12_RESOURCE_BARRIER> = args.0[..used]
             .iter()
             .map(|b| transition(b, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON))

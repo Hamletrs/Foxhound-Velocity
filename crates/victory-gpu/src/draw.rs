@@ -648,6 +648,9 @@ pub(crate) struct State {
     /// Cached bound root parameters per domain (graphics=0, compute=1), cleared
     /// whenever `host_roots[domain]` changes.
     bound_roots: [BoundRootCache; 2],
+    /// Last observed `HostList::data_merge_flushes()` so graphics root cache is
+    /// invalidated after a data-merged `ExecuteIndirect` mutates root arguments.
+    seen_data_merge: u64,
     host_heaps: [usize; 2],
     host_heaps_set: bool,
     /// Tables made afresh in this list: (table, slot count, contents) → first
@@ -1525,6 +1528,8 @@ impl State {
         self.ambient_tables.clear();
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
+        self.bound_roots = Default::default();
+        self.seen_data_merge = 0;
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
         self.fresh_tables.clear();
@@ -1811,6 +1816,8 @@ impl State {
     pub(crate) fn replay(&mut self, list: &HostList) {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
+        self.bound_roots = Default::default();
+        self.seen_data_merge = 0;
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
         if self.topology_set {
@@ -2002,6 +2009,18 @@ impl State {
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> Option<&'static HostPipeline> {
+        self.prepare_for_inner(list, indexed, mesh, None)
+    }
+
+    /// Shared preparation for normal draws (`data_out: None`) and the opening
+    /// draw of a `VICTORY_INDIRECT_DATA_MERGE=1` run (`data_out: Some(...)`).
+    fn prepare_for_inner(
+        &mut self,
+        list: &HostList,
+        indexed: bool,
+        mesh: bool,
+        data_out: Option<(&DataSig, &mut Vec<u32>)>,
+    ) -> Option<&'static HostPipeline> {
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return None;
@@ -2015,7 +2034,7 @@ impl State {
             // Its geometry stage would turn each triangle into a rectangle.
             once!("a rectangle pipeline drawn with another topology");
         }
-        if !self.bind(list, p, false) {
+        if !self.bind_inner(list, p, false, data_out) {
             return None;
         }
         let l = &list.list;
@@ -2099,6 +2118,23 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        self.bind_inner(list, p, compute, None)
+    }
+
+    fn bind_inner(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        compute: bool,
+        mut data_out: Option<(&DataSig, &mut Vec<u32>)>,
+    ) -> bool {
+        if !compute {
+            let flushes = list.data_merge_flushes();
+            if self.seen_data_merge != flushes {
+                self.seen_data_merge = flushes;
+                self.bound_roots[0].clear();
+            }
+        }
         let l = &list.list;
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
@@ -2185,6 +2221,10 @@ impl State {
             // The title may release the pipeline before it submits the list.
             list.bind_pipeline(&p.name, &p.pso, &p.root);
         }
+        let dm_capture_srvs = data_out.as_ref().is_some_and(|(ds, _)| ds.includes_title_srvs);
+        if let Some((_, out)) = data_out.as_mut() {
+            out.clear();
+        }
         for stage in &p.stages {
             let t = stage.translated();
             STORES.set(t.stores);
@@ -2252,7 +2292,9 @@ impl State {
                     self.user.clear();
                     self.user.extend_from_slice(values);
                 }
-                if self.bound_roots[usize::from(compute)].check_and_set_constants(param, values) {
+                if let Some((_, out)) = data_out.as_mut() {
+                    out.extend_from_slice(values);
+                } else if self.bound_roots[usize::from(compute)].check_and_set_constants(param, values) {
                     // SAFETY: an open list; `values` covers the parameter.
                     unsafe {
                         if compute {
@@ -2325,9 +2367,13 @@ impl State {
                         }
                         continue;
                     }
+                    let capture_this = data_out.is_some() && (!srv || dm_capture_srvs);
                     let tabled = srv && crate::pipeline::host::bounded_root_srvs();
                     let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot))
                     else {
+                        if capture_this {
+                            return false;
+                        }
                         once!(slot, "a shader reads a root view the title did not set");
                         // A table left unset is undefined: a null view.
                         if tabled && !self.root_srv_table(list, None, param, compute, false) {
@@ -2348,6 +2394,9 @@ impl State {
                         continue;
                     }
                     let Some(mut gpu) = root_view(list, address, srv) else {
+                        if capture_this {
+                            return false;
+                        }
                         continue;
                     };
                     if biased {
@@ -2358,6 +2407,13 @@ impl State {
                             0,
                             None,
                         ));
+                    }
+                    if capture_this {
+                        if let Some((_, out)) = data_out.as_mut() {
+                            out.push(gpu as u32);
+                            out.push((gpu >> 32) as u32);
+                        }
+                        continue;
                     }
                     let entry = if srv { BoundRoot::Srv(gpu) } else { BoundRoot::Cbv(gpu) };
                     if self.bound_roots[usize::from(compute)].check_and_set(param, entry) {
@@ -2403,10 +2459,108 @@ impl State {
                 }
             }
         }
+        if let Some((ds, out)) = data_out.as_ref()
+            && out.len() != ds.payload_dwords as usize
+        {
+            return false;
+        }
         // Depth textures it writes through unordered access: their colour
         // twins hold what they lack from here on.
         list.twins_written();
         true
+    }
+
+    /// Fast per-draw root-payload builder for draws 1..K-1 continuing an open
+    /// `VICTORY_INDIRECT_DATA_MERGE=1` run on the same graphics pipeline: mirrors
+    /// descriptor tables, resolves variable root CBVs/SRVs and `user_data` into
+    /// `out` (in ascending `RootParameterIndex` order) without emitting any D3D12
+    /// root/PSO/IA/OM commands.
+    fn fill_data_payload(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        ds: &DataSig,
+        out: &mut Vec<u32>,
+    ) -> bool {
+        let tested = if self.depth_state == DEPTH_READ { self.depth } else { 0 };
+        TESTED_DEPTH.set((tested, false));
+        out.clear();
+        for stage in &p.stages {
+            let t = stage.translated();
+            STORES.set(false);
+            let made = self.tables(list, &t.tables, false);
+            STORES.set(true);
+            if made.iter().any(|m| m.1 == u32::MAX) {
+                return false;
+            }
+            if let Some((_, dwords)) = stage.user_data {
+                let mut room = [0u32; 64];
+                let mut more = Vec::new();
+                let values: &mut [u32] = match room.get_mut(..dwords as usize) {
+                    Some(values) => values,
+                    None => {
+                        more.resize(dwords as usize, 0);
+                        &mut more
+                    }
+                };
+                for u in &t.host.user_data {
+                    if let RootType::Other(kind) = u.root {
+                        values[u.index as usize] = self.host_word(false, kind, u.slot, u.dword, None);
+                        continue;
+                    }
+                    let fresh = made.iter().find(|m| m.0 == u.slot && u.root == RootType::Table);
+                    values[u.index as usize] = match fresh {
+                        Some(&(_, offset)) => offset,
+                        None => self.user_value(false, u.slot, u.root, u.dword),
+                    };
+                }
+                out.extend_from_slice(values);
+            }
+            for &(slot, _) in &stage.root_cbvs {
+                let Some(&Root::View(address)) = self.roots_ref(false).get(usize::from(slot)) else {
+                    return false;
+                };
+                let Some(gpu) = root_view(list, address, false) else {
+                    return false;
+                };
+                out.push(gpu as u32);
+                out.push((gpu >> 32) as u32);
+            }
+            if ds.includes_title_srvs {
+                for &(slot, _) in &stage.root_srvs {
+                    if slot == victory_shader::emit::SLOT_STRIDES
+                        || slot == victory_shader::emit::SLOT_TABLE_STRIDES
+                        || slot == victory_shader::emit::SLOT_MEMORY
+                    {
+                        continue;
+                    }
+                    let Some(&Root::View(address)) = self.roots_ref(false).get(usize::from(slot)) else {
+                        return false;
+                    };
+                    let Some(mut gpu) = root_view(list, address, true) else {
+                        return false;
+                    };
+                    let biased = t.host.user_data.iter().any(|u| {
+                        u.slot == slot && u.root == RootType::Other(victory_shader::emit::USER_VIEW_BIAS)
+                    });
+                    if biased {
+                        gpu -= u64::from(self.host_word(false, victory_shader::emit::USER_VIEW_BIAS, slot, 0, None));
+                    }
+                    out.push(gpu as u32);
+                    out.push((gpu >> 32) as u32);
+                }
+            }
+        }
+        // If this draw began sampling the read-only depth target when draw 0 did not,
+        // abort continuing so `prepare_for` transitions depth to `DEPTH_READ | SHADER_RESOURCE`.
+        if self.depth != 0
+            && self.depth_state == DEPTH_READ
+            && self.last_depth_state == DEPTH_READ
+            && TESTED_DEPTH.get().1
+        {
+            return false;
+        }
+        out.len() == ds.payload_dwords as usize
     }
 
     /// Binds a root UAV: a raw unordered access view of the title buffer's
@@ -5510,6 +5664,18 @@ impl State {
             why("mesh draws are switched off (VICTORY_MESH_TEST=skip)");
             return false;
         }
+        // Phase 3 (P1 GPU): pack variable per-draw bindings into multi-record
+        // ExecuteIndirect runs via the batched clamp compute shader.
+        if crate::indirect::merge::data_merge()
+            && batches() > 0
+            && max == 1
+            && count.is_none()
+            && matches!(kind, DRAW | INDEXED | MESH)
+            && !(crate::pipeline::is_builder(self.pipeline as This) || kind == MESH && mesh_test() == 2)
+            && let Some(ok) = self.execute_indirect_data_merge(list, p, &args, arguments, len, kind)
+        {
+            return ok;
+        }
         // One record without a count: clamped in a batch (`batches`).
         let batch = if batches() > 0 && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
@@ -5642,7 +5808,7 @@ impl State {
             let joined = verdict == merge::Verdict::Joins
                 && joining
                 && match run.as_mut() {
-                    Some((r, Some(held))) => match host_signature(kind, r.step) {
+                    Some((r, Some(held))) if !held.data_merge => match host_signature(kind, r.step) {
                         Some(signature) => {
                             if held.signature.as_raw() != signature.as_raw() {
                                 held.signature = ID3D12CommandSignature::clone(signature);
@@ -5688,6 +5854,7 @@ impl State {
                     Some(merge::Held {
                         signature: ID3D12CommandSignature::clone(signature),
                         buffer: bounded.clone(),
+                        data_merge: false,
                     }),
                 ));
                 list.hold_indirect();
@@ -5749,6 +5916,299 @@ impl State {
         }
         true
     }
+
+    /// Phase 3 (P1 GPU): tries to execute a single graphics indirect draw/mesh
+    /// by packing its per-draw variable root arguments into the open batch's
+    /// scratch buffer (`batch::Table::place_data`) and merging consecutive
+    /// compatible draws into a single multi-record `ExecuteIndirect`.
+    /// Returns `None` to fall back to the standard path without side effects.
+    fn execute_indirect_data_merge(
+        &mut self,
+        list: &HostList,
+        p: &'static HostPipeline,
+        args: &std::sync::Arc<crate::shadow::Shadow>,
+        arguments: u64,
+        len: u64,
+        kind: u32,
+    ) -> Option<bool> {
+        use crate::indirect::merge;
+        const INDEXED: u32 = 1;
+        const MESH: u32 = 10;
+        const BATCH_USE: usize = usize::MAX - 0x78;
+
+        let ds = data_signature(p, kind)?;
+        if list.first_use(BATCH_USE) {
+            self.batch = None;
+        }
+        self.synced();
+        let (id, offset) = (args.id(), args.offset(arguments));
+        let pso_raw = p.pso.as_raw() as usize;
+        let title_calls = list.title_calls();
+        let detail = self.rebind_detail;
+
+        // Fast path: continue an already-open data-merged run on this list.
+        let can_continue = {
+            let run = list.indirect_run();
+            if let Some((r, Some(held))) = run.as_ref()
+                && held.data_merge
+                && r.kind == kind
+                && r.pipeline == pso_raw
+                && r.calls == title_calls
+                && r.detail[merge::REBIND_HEAPS] == detail[merge::REBIND_HEAPS]
+                && r.detail[merge::REBIND_PIPELINE] == detail[merge::REBIND_PIPELINE]
+                && r.detail[merge::REBIND_VB_IB] == detail[merge::REBIND_VB_IB]
+                && (ds.includes_title_srvs || r.detail[merge::REBIND_VIEWS] == detail[merge::REBIND_VIEWS])
+                && let Some(b) = &self.batch
+            {
+                b.scratch.as_raw() as usize == r.buffer
+                    && b.table.next_dst() == r.next()
+                    && b.table.can_place_data(id, offset, kind, ds.stride, ds.payload_dwords)
+            } else {
+                false
+            }
+        };
+
+        let mut payload = Vec::with_capacity(ds.payload_dwords as usize);
+        if can_continue && self.fill_data_payload(list, p, ds, &mut payload) {
+            let mut run = list.indirect_run();
+            if let Some((r, Some(held))) = run.as_mut()
+                && held.data_merge
+                && let Some(b) = &mut self.batch
+                && b.scratch.as_raw() as usize == r.buffer
+                && b.table.next_dst() == r.next()
+                && b.table.place_data(id, offset, kind, ds.stride, &payload).is_some()
+            {
+                args.refresh(list, arguments, len);
+                self.window = None;
+                r.records += 1;
+                r.calls = list.title_calls();
+                r.rebinds = self.rebinds();
+                r.detail = self.rebind_detail;
+                r.epoch = list.epoch();
+                drop(run);
+                merge::count(merge::Verdict::Joins, true);
+                self.drew(Some(p));
+                DRAWN.fetch_add(1, Ordering::Relaxed);
+                return Some(true);
+            }
+        }
+
+        // Start a new data-merged run (Draw 0): flush any held execution first.
+        unsettle_indirect(list);
+        let needs_new_batch = match &self.batch {
+            Some(b) => !b.table.can_place_data(id, offset, kind, ds.stride, ds.payload_dwords),
+            None => true,
+        };
+        if needs_new_batch {
+            self.batch = None;
+            let (table, scratch) = crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args))?;
+            self.host_pipeline = 0;
+            self.host_roots[1] = 0;
+            if !table.can_place_data(id, offset, kind, ds.stride, ds.payload_dwords) {
+                self.batch = Some(Batch { table, scratch, wrote: false });
+                return None;
+            }
+            self.batch = Some(Batch { table, scratch, wrote: false });
+        }
+
+        let epoch_before = list.epoch();
+        self.prepare_for_inner(list, kind == INDEXED, kind == MESH, Some((ds, &mut payload)))?;
+        let b = self.batch.as_mut()?;
+        let at = b.table.place_data(id, offset, kind, ds.stride, &payload)?;
+        let scratch = b.scratch.clone();
+        args.refresh(list, arguments, len);
+        self.window = None;
+
+        #[cfg(feature = "diagnostics")]
+        list.note_op(|| {
+            self.op_text(format!("indirect kind {kind} max 1 at {arguments:#x}"), false)
+        });
+
+        let call = merge::Call {
+            calls: list.title_calls(),
+            rebinds: self.rebinds(),
+            detail: self.rebind_detail,
+            kind,
+            pipeline: pso_raw,
+            single: true,
+            alone: false,
+            clamped: needs_new_batch,
+            epoch: epoch_before,
+            buffer: scratch.as_raw() as usize,
+            at,
+            step: ds.stride,
+        };
+        let epoch_after = list.epoch();
+        {
+            let mut run = list.indirect_run();
+            let verdict = merge::verdict(run.as_ref().map(|(r, _)| r), &call);
+            merge::count(verdict, false);
+            *run = Some((
+                merge::Run::of(&call, epoch_after),
+                Some(merge::Held {
+                    signature: ID3D12CommandSignature::clone(&ds.sig),
+                    buffer: scratch,
+                    data_merge: true,
+                }),
+            ));
+        }
+        list.hold_indirect();
+        self.drew(Some(p));
+        DRAWN.fetch_add(1, Ordering::Relaxed);
+        Some(true)
+    }
+}
+
+/// Cached multi-argument D3D12 command signature for `VICTORY_INDIRECT_DATA_MERGE=1`.
+struct DataSig {
+    sig: ID3D12CommandSignature,
+    payload_dwords: u32,
+    stride: u32,
+    includes_title_srvs: bool,
+}
+
+/// Builds or retrieves the cached [`DataSig`] for `(p.root, kind)`:
+/// layout is `[root_cbvs (8B each), title root_srvs (8B each if direct),
+/// stage user_data constants (4B each), draw/mesh arg]`, padded to 8-byte stride.
+fn data_signature(p: &HostPipeline, kind: u32) -> Option<&'static DataSig> {
+    type Entry = ((usize, u32), Option<&'static DataSig>);
+    static MADE: std::sync::Mutex<Vec<Entry>> = std::sync::Mutex::new(Vec::new());
+    thread_local! {
+        static CACHE: std::cell::RefCell<Vec<Entry>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    if p.compute || !matches!(kind, 0 | 1 | 10) {
+        return None;
+    }
+    let key = (p.root.as_raw() as usize, kind);
+    if let Ok(Some(found)) = CACHE.try_with(|cache| {
+        cache.borrow().iter().find_map(|&(k, s)| (k == key).then_some(s))
+    }) {
+        return found;
+    }
+    let built = {
+        let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&(_, s)) = made.iter().find(|&&(k, _)| k == key) {
+            s
+        } else {
+            let created = build_data_signature(p, kind).map(|ds| &*Box::leak(Box::new(ds)));
+            made.push((key, created));
+            created
+        }
+    };
+    let _ = CACHE.try_with(|cache| cache.borrow_mut().push((key, built)));
+    built
+}
+
+fn build_data_signature(p: &HostPipeline, kind: u32) -> Option<DataSig> {
+    if p.stages.iter().any(|s| {
+        s.translated().stores
+            || !s.root_uavs.is_empty()
+            || s.shader.ambient.is_some()
+            || s.translated().host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY)
+    }) {
+        return None;
+    }
+    let includes_title_srvs = !crate::pipeline::host::bounded_root_srvs();
+    // When bounded root SRVs are active (1-view descriptor tables), pipelines
+    // with title root SRVs change those tables on nearly every indirect draw,
+    // so skip packing them into single-record `DataSig` runs.
+    if !includes_title_srvs
+        && p.stages.iter().any(|s| {
+            s.root_srvs.iter().any(|&(slot, _)| {
+                slot != victory_shader::emit::SLOT_STRIDES
+                    && slot != victory_shader::emit::SLOT_TABLE_STRIDES
+                    && slot != victory_shader::emit::SLOT_MEMORY
+            })
+        })
+    {
+        return None;
+    }
+    let mut args: Vec<D3D12_INDIRECT_ARGUMENT_DESC> = Vec::new();
+    let mut payload_dwords = 0u32;
+    // D3D12 requires command-signature root arguments in strictly ascending
+    // `RootParameterIndex` order, which matches `pipeline::host`'s exact layout:
+    // per stage, `user_data` -> `root_cbvs` -> `root_srvs`.
+    for stage in &p.stages {
+        if let Some((param, dwords)) = stage.user_data {
+            args.push(D3D12_INDIRECT_ARGUMENT_DESC {
+                Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
+                Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
+                    Constant: D3D12_INDIRECT_ARGUMENT_DESC_0_1 {
+                        RootParameterIndex: param,
+                        DestOffsetIn32BitValues: 0,
+                        Num32BitValuesToSet: dwords,
+                    },
+                },
+            });
+            payload_dwords += dwords;
+        }
+        for &(_, param) in &stage.root_cbvs {
+            args.push(D3D12_INDIRECT_ARGUMENT_DESC {
+                Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW,
+                Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
+                    ConstantBufferView: D3D12_INDIRECT_ARGUMENT_DESC_0_2 {
+                        RootParameterIndex: param,
+                    },
+                },
+            });
+            payload_dwords += 2;
+        }
+        if includes_title_srvs {
+            for &(slot, param) in &stage.root_srvs {
+                if slot == victory_shader::emit::SLOT_STRIDES
+                    || slot == victory_shader::emit::SLOT_TABLE_STRIDES
+                    || slot == victory_shader::emit::SLOT_MEMORY
+                {
+                    continue;
+                }
+                args.push(D3D12_INDIRECT_ARGUMENT_DESC {
+                    Type: D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW,
+                    Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
+                        ShaderResourceView: D3D12_INDIRECT_ARGUMENT_DESC_0_3 {
+                            RootParameterIndex: param,
+                        },
+                    },
+                });
+                payload_dwords += 2;
+            }
+        }
+    }
+    if args.is_empty() || payload_dwords > 160 {
+        return None;
+    }
+    let arg_words = crate::indirect::batch::words(kind)?;
+    let raw_bytes = (payload_dwords + arg_words) * 4;
+    let stride = (raw_bytes + 7) & !7;
+    if stride > 192 {
+        return None;
+    }
+    args.push(D3D12_INDIRECT_ARGUMENT_DESC {
+        Type: D3D12_INDIRECT_ARGUMENT_TYPE(kind as i32),
+        ..Default::default()
+    });
+    let desc = D3D12_COMMAND_SIGNATURE_DESC {
+        ByteStride: stride,
+        NumArgumentDescs: args.len() as u32,
+        pArgumentDescs: args.as_ptr(),
+        NodeMask: 0,
+    };
+    let mut sig: Option<ID3D12CommandSignature> = None;
+    // SAFETY: valid argument descriptors matching `p.root`.
+    let result = unsafe {
+        crate::host::host()?
+            .device
+            .CreateCommandSignature(&desc, Some(&p.root), &mut sig)
+    };
+    if let Err(e) = result {
+        once!(error = %e, kind, stride, payload_dwords, "data-merge command signature refused");
+        return None;
+    }
+    Some(DataSig {
+        sig: sig?,
+        payload_dwords,
+        stride,
+        includes_title_srvs,
+    })
 }
 
 /// Before something is recorded into `list` for an indirect execution (a
