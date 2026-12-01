@@ -10301,9 +10301,9 @@ impl Batch {
     }
 
     fn flush(&mut self) {
-        self.refresh_textures();
         self.index.clear();
         if self.refreshes.is_empty() {
+            self.refresh_textures();
             return;
         }
         let (began, all) = (std::time::Instant::now(), self.refreshes.len());
@@ -10350,14 +10350,23 @@ impl Batch {
             // writes that copy and reads title memory, nothing of another's.
             // The time counted is the time it took, not the threads' sum.
             let started = std::time::Instant::now();
-            let before = PREPARING[0].load(Ordering::Relaxed);
+            let before = [PREPARING[0].load(Ordering::Relaxed), PREPARING[2].load(Ordering::Relaxed)];
             FLUSHES[3].fetch_add(self.refreshes.len() as u64, Ordering::Relaxed);
+            let merged_due = if light && wide_textures() && !self.due.is_empty() {
+                std::mem::take(&mut self.due)
+            } else {
+                Vec::new()
+            };
+            if merged_due.is_empty() {
+                self.refresh_textures();
+            }
+            let had_due = !merged_due.is_empty();
             if light {
                 let refreshes = std::mem::take(&mut self.refreshes);
                 let many = refreshes.len() > FEW;
                 crate::shadow::wide_chunks(
-                    0,
-                    |_| {},
+                    merged_due.len(),
+                    move |i| merged_due[i].refresh(),
                     refreshes.len(),
                     64,
                     move |start, end| {
@@ -10397,9 +10406,18 @@ impl Batch {
                     .collect();
                 crate::shadow::wide_run(jobs);
             }
-            let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
-            PREPARING[0].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
+            let took = started.elapsed().as_micros() as u64;
+            let summed0 = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before[0]);
+            if had_due {
+                let summed2 = PREPARING[2].load(Ordering::Relaxed).saturating_sub(before[1]);
+                PREPARING[2].fetch_sub(summed2, Ordering::Relaxed);
+                PREPARING[0].fetch_sub(summed0, Ordering::Relaxed);
+                PREPARING[0].fetch_add(took, Ordering::Relaxed);
+            } else {
+                PREPARING[0].fetch_sub(summed0.saturating_sub(took), Ordering::Relaxed);
+            }
         } else {
+            self.refresh_textures();
             for (shadow, from, to) in self.refreshes.drain(..) {
                 Self::update(&shadow, from, to);
             }

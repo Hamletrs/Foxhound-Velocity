@@ -1083,7 +1083,15 @@ pub(crate) fn read_journal() -> JournalRead {
     JournalRead(journal())
 }
 
-pub(crate) fn nothing_new_in(j: &JournalRead, start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
+pub(crate) fn nothing_new_in(
+    j: &JournalRead,
+    start: usize,
+    end: usize,
+    base: usize,
+    copied: &[u64],
+    ranged: u64,
+    all_taken: bool,
+) -> bool {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // The bits first, then the journal, as in `writes`.
     let known = published(start, end);
@@ -1098,7 +1106,7 @@ pub(crate) fn nothing_new_in(j: &JournalRead, start: usize, end: usize, base: us
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
         return false;
     };
-    if !(ranged != 0 || taken.iter().all(|&at| at != 0)) {
+    if !(all_taken || ranged != 0 || taken.iter().all(|&at| at != 0)) {
         return false;
     }
     if last.saturating_sub(first) <= 4 {
