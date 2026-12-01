@@ -61,5 +61,7 @@ if ($Package) {
     $zip = "$dir.zip"
     $packageFiles = Get-ChildItem -LiteralPath $dir | Where-Object Name -in 'Foxhound.exe','victory.exe','README.txt','LICENSE','D3D12'
     Compress-Archive -LiteralPath $packageFiles.FullName -DestinationPath $zip -Force
-    Get-ChildItem $dir, $zip | ForEach-Object { '{0,12:N0}  {1}  {2}' -f $_.Length, (Get-FileHash $_.FullName -Algorithm SHA256).Hash, $_.Name }
+    $packageFiles + (Get-Item -LiteralPath $zip) | Where-Object { -not $_.PSIsContainer } | ForEach-Object {
+        '{0,12:N0}  {1}  {2}' -f $_.Length, (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash, $_.Name
+    }
 }
