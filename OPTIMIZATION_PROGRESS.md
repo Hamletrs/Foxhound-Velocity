@@ -221,3 +221,100 @@ El presupuesto de 30 FPS es **33,33 ms por fotograma**. Frente a las referencias
 2. **Dos prototipos independientes.** Una familia mesh con bindings como datos y una familia de memoria con generaciones. Cada variante en un commit separado y opt-in. Dejar P2 condicionado al coste de los shaders medidos. P3 es un ensayo aislado, a decidir por soporte exacto y coste. Como criterio de descarte temprano, cada piloto P1 debe aportar varios milisegundos repetibles en la ruta a la que apunta o demostrar cobertura escalable bajo las mismas invariantes. Extrapolaciones y sus supuestos se registran como hipótesis.
 3. **Validación en el portátil.** Alternar A/B al menos tres pares, con caché estabilizada, mismo guardado y recorrido, misma salida y modo DLSS, FG desactivado y estado térmico comparable. Registrar FPS nativos, tiempo medio, p95/p99 sobre intervalos individuales, frecuencia de superar 33,33 ms, ruta crítica CPU/GPU y esperas, colas, bytes y presupuesto local/no local, memoria comprometida y defectos visuales. Mantener referencia de arranque frío por separado. Validar también sesión larga, cambios de escena, agua, partículas, sombras, reaparición de recursos y presión de memoria. Contrastar latencia de entrada por separado si cambia la profundidad de cola.
 4. **Aceptación.** Cada cambio debe superar la variación de la referencia, mantener calidad y corrección y sobrevivir a la prueba larga. Para declarar 30 FPS estables, exigir al menos 30 FPS nativos y p95 de presentación ≤33,33 ms en los recorridos acordados, informar p99 y los fallos, y descontar solo las cargas previamente delimitadas. Verificar el conjunto porque puede trasladar el cuello de botella. **Estado al cerrar esta fase:** diseños e hipótesis documentados, con evidencias de Git y registros. Los prototipos y sus mejoras están pendientes de medición.
+
+## 11. Implementación y verificación arquitectónica (`rtx4060-arch-exp`, Fases P0–P3 + CPU Submitting)
+
+Todos los prototipos arquitectónicos de la sección 10 se desarrollaron en la rama experimental `rtx4060-arch-exp` (partiendo de `dbbc362`), manteniendo intacta `rtx4060-laptop` como referencia estable de Ronda 5. Todas las pruebas se ejecutaron en el hardware objetivo (**i7-13620H**, **RTX 4060 Laptop 8 GB**, **32 GB DDR4**, Windows x64) con **Frame Generation desactivado**, `VICTORY_CACHE_DIR=D:\FoxhoundCache` (83.845 pipelines precalentados con `victory warm` para `BINDLESS=0` y `BINDLESS=1`) y sin modificar el ejecutable original.
+
+### 11.1 Commits implementados en `rtx4060-arch-exp`
+
+1. `8f791d4` — `diag(p0)`: Instrumentación de bajo coste (`VICTORY_P0_CENSUS=1` + `VICTORY_GPU_TIMING=async`).
+2. `b211aa7` — `feat(p1-cpu)`: Ruta rápida de coherencia lock-free por generación de página (64 KiB) y región (4 MiB) + `CleanStamp` seqlock + `AskCache` selectivo (`VICTORY_COHERENCE_GEN=1`, verificador `VICTORY_COHERENCE_VERIFY=1`).
+3. `52da5c4` — `feat(p1-gpu)`: Empaquetado de bindings variables por registro en `ExecuteIndirect` multi-registro dentro del pase `clamp` existente (`VICTORY_INDIRECT_DATA_MERGE=1`, sin dispatches ni barreras extra, pool `DATA_BATCH_POOL` de 96 KiB, validado con prueba GPU WARP `warp_data_merge_packs_distinct_bindings_per_record`).
+4. `3021ec5` — `feat(p3-gpu)`: Casting de formato relajado cero-copias vía `ID3D12Device10::CreateCommittedResource3` (`VICTORY_RELAXED_ALIAS=1`, `[R32_UINT, R9G9B9E5_SHAREDEXP, R32_FLOAT, R32_SINT]`, unificando estado vía `Arc<HostTexture>` compartido; validado en RTX 4060 real con `relaxed_alias_r32_uint_to_r9g9b9e5_zero_copy` para `flags=0x4` y `0x5`).
+5. `cbb3c7b` — `feat(p1-cpu,p3-gpu)`:
+   - `VICTORY_GUARD_FIRST=1`: ejecuta `guard_ahead` (`MEM_MAPPED`, `watched == GUARDED`) en un hilo dedicado en P-cores (`victory-guard`) en paralelo con `victory-ask` (`MEM_PRIVATE` `GetWriteWatch`, mutuamente excluyente) y `card_steps`.
+   - `VICTORY_SMART_BARRIERS=1`: inspecciona `D3D12_BARRIER_GROUP` reales en `thin.rs` para omitir `UAV_BARRIER(NULL)` globales redundantes en transiciones de texturas no-UAV (ya emitidas por `HostList::transition_copy`), preservando conservadoramente toda barrera UAV/COMMON/COPY_DEST.
+6. `95b980f` — `feat(p1-gpu)`: `VICTORY_BINDLESS_ROOT_SRVS=1` (`victory-shader` + `victory-gpu`): sustituye parámetros root SRV de 1 vista en tablas de descriptores por índices de 32 bits en `ResourceDescriptorHeap[user_data]` (`USER_ROOT_SRV_SLOT = 0x107`), manteniendo el **100 % de la comprobación de límites de PR #493** (291/291 pruebas de `victory-shader` en verde) y desbloqueando el agrupado seguro de `ExecuteIndirect` sin TDR.
+7. `a12e252` — `feat(p4c-cpu)`:
+   - `VICTORY_SPLIT_PRELUDE=1`: calcula las transiciones de estado secuencialmente en el hilo `submitting` (`PreludePlan`, sin llamadas D3D12) y traslada la grabación D3D12 de los preludes (`allocator.Reset`, `list.Reset`, `ResourceBarrier`, `CopyTextureRegion`, `Close`) al hilo `victory-send` (`Handoff`, que disponía de ~37 ms libres/frame), reteniendo la vida de cada `Prelude` en `Flight::preludes` (`OwnedPreludes`).
+   - Recorrido único fusionado en `copy_spans_with_guarded` / `copy_spans_with_card_reads` y `refresh_front` indexado directamente por `spans_at` (elimina `Vec<Touch>` y la segunda tabla hash `ByCopy` + caché 1-entrada `last_ahead` en `Batch::add`).
+   - Reparto atómico lock-free en `land::Pool` (10/10 pruebas `land::` + `written_spans_tests` OK).
+
+### 11.2 Censo P0 y validación GPU asíncrona (`VICTORY_GPU_TIMING=async`, Series S Perf)
+
+Medición directa de tiempos GPU sin serializar listas (`diag`, `--features victory/diagnostics`):
+
+| Categoría GPU (Series S Perf) | Base P0 (`p0-ss-perf2`) | Pila completa (`p3b-gpu-full`) | Cambio |
+|---|---:|---:|---:|
+| **Total GPU por frame** | **44,6 ms** | **39,9 ms** | **-4,7 ms (-10,5 %)** |
+| `indirect` (comandos / frame) | 26,1 ms (4.502 cmds) | **23,2 ms (1.379 cmds)** | **-2,9 ms (-11,1 %), -3.123 llamadas (-69,4 %)** |
+| `alias copy` (`R32_UINT→R9G9B9E5`) | 1,65 ms (82,6 cmds) | **0,00 ms (0 cmds)** | **-1,65 ms (-100 %, 59/59 texturas cero-copias)** |
+| `dispatch` | 11,2 ms (1.079 cmds) | 11,2 ms | Neutro (dominado por cómputo del título) |
+| `mesh` directo | 4,1 ms (814 cmds) | 4,1 ms | Neutro |
+| `draw` / `indexed` / `copy` | 1,5 ms | 1,4 ms | Neutro |
+| Barreras UAV globales del título / frame | 840 | **216** | **-74,2 % (`VICTORY_SMART_BARRIERS=1`)** |
+| Familia mesh top `fd08d25a` | 2,69 ms (40 cmds) | **1,01 ms (3 cmds)** | **-62,5 %** |
+
+**Conclusión P0→P3b en GPU:** La GPU bajó por debajo de los 40 ms (`39,9 ms`, ~25 FPS de techo GPU en Series S Perf), dejando al hilo CPU `submitting` como cuello de botella principal.
+
+### 11.3 Ablación controlada en `dist` PGO (selección de configuración campeona)
+
+Tras entrenar un perfil PGO fresco sobre toda la pila arquitectónica (`target\pgo-data-arch\merged.profdata`: 18 `.profraw`, 59.766 funciones, 306.991 bloques, **73,4 mil millones de conteos**) y compilar `dist` + Fat LTO + `CGU=1` + `target-cpu=native` (`build-launcher.ps1 -Package -PgoProfile`), la ablación en Series S Perf (`WarmupSeconds 20`, `MeasureSeconds 35`) aisló el efecto individual de cada switch:
+
+| Corrida (`dist` PGO, Series S Perf) | FPS | Media ms | p95 ms | SubMs | Ask ms | Und ms | Ref ms | Pend | Decisión |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `abl-gpu-only` (`RELAXED_ALIAS+SMART_BARRIERS+BINDLESS+DATA_MERGE+SPLIT_PRELUDE`, `h50`) | 13,79 | 72,50 | 97,3 | 63,37 | 10,71 | 7,97 | 18,22 | 134,7 | Base GPU+Prelude |
+| `abl-plus-coh` (+ `VICTORY_COHERENCE_GEN=1`) | 13,56 | 73,72 | 104,3 | 62,90 | **13,89 (+3,18)** | 7,43 | **16,24 (-1,98)** | 86,1 | **Desactivado por defecto en `dist` PGO** (`+3,18 ms` en `Ask` supera `-1,98 ms` en `Ref`) |
+| `abl-plus-gf` (+ `VICTORY_GUARD_FIRST=1`, `h50`) | 13,64 | 73,32 | **92,9** | 65,45 | 10,28 | 7,55 | 20,56 | 42,4 | **Mantenido** (mejor p95 y worst `117,5 ms`) |
+| `abl-gpu-h0` (`gpu-only` + `VICTORY_GUARD_HOT=0`) | 14,84 | 67,39 | 94,6 | 58,33 | 9,83 | **6,20** | 17,15 | 1,4 | **Mantenido** (reduce `SEND_OWN` -35 % y páginas de heap -50 %) |
+| `cand-h0-nogf` (`Pend=0`, sin `GUARD_FIRST`) | 14,80 | 67,57 | 96,0 | 57,35 | 10,01 | 5,92 | 16,91 | 0,0 | Comparación directa |
+| **`cand-h0-gf`** (`Pend=0`, **+ `GUARD_FIRST=1`**) | **14,85** | **67,35** | **93,1** | **56,45** | **8,38 (-1,63)** | 6,45 | 17,05 | **0,0** | **Configuración campeona** (`>100 ms`: `35 → 21`, -40 %) |
+
+### 11.4 Experimentos descartados o revertidos
+
+- **`VICTORY_ROOT_SRV_DIRECT=1` (Descartado / Inseguro):** Regresión de `+5,2 ms` GPU en `p3-diag-off` (`26,1 → 31,3 ms`), `-1,0 FPS` en `release` y un **GPU Device Removed (TDR)** real al retirar las comprobaciones de límites de PR #493. Reemplazado por `VICTORY_BINDLESS_ROOT_SRVS=1` (100 % seguro, 0 TDR, `-2,9 ms` GPU).
+- **`VICTORY_GUARD_HOT=150` (Descartado):** Amplificó las recopias en los ~20 envíos/frame (`SEND_OWN` `33,9 → 82,0 MB/f`, páginas de heap `653 → 1.727`), cayendo a `11,75 FPS` (`SubMs = 78,3 ms`). La dirección opuesta (`VICTORY_GUARD_HOT=0`) recortó tráfico y mejoró FPS.
+- **`hot_spin` + afinidad P-cores en `victory-under` / `victory-records` (`land.rs`, Revertido):** En `p4c-full-hot0`, mantener 5 hilos `victory-under` girando a prioridad `AboveNormal` sobre los mismos 6 P-cores físicos que `victory-wide-0..5` causó sobresuscripción (`refreshes` `+6,5 ms`, `planning` `+2,1 ms`). Revertido conservando únicamente el cursor atómico lock-free.
+- **`VICTORY_COHERENCE_GEN=1` (Dejado opt-in / OFF por defecto):** Positivo en `--release` (`+3,25 %` a `+5,12 %`), pero en `dist` PGO donde `nothing_new_in` en 7 hilos ya es muy rápido, actualizar generaciones por página en `ask_once` añade `+3,18 ms` a `Ask` frente a `-1,98 ms` ahorrados en `Ref`.
+
+### 11.5 Verificación final A/B alternada en `dist` PGO (Frame Generation OFF, `Pend = 0`)
+
+Todas las corridas usan el binario final `target\dist\dist\victory.exe` (`target\foxhound-windows-x64`), `WarmupSeconds 25`, `MeasureSeconds 60`, **Frame Generation OFF**, comparando **A = Base Ronda 5** (nuevos switches OFF, `GUARD_HOT=50`) frente a **B = Pila campeona `rtx4060-arch-exp`** (`RELAXED_ALIAS=1`, `SMART_BARRIERS=1`, `BINDLESS_ROOT_SRVS=1`, `INDIRECT_DATA_MERGE=1`, `SPLIT_PRELUDE=1`, `GUARD_FIRST=1`, `GUARD_HOT=0`).
+
+#### Serie S + DLSS Performance (1440p, FG OFF) — 3 pares A/B alternados estrictos
+
+| Corrida | FPS | Media ms | Mediana | p95 ms | p99 ms (1% low) | Worst ms | >100 ms | Ind / Prep | SubMs (SplitPre) | GPU Util / W | VRAM avg | Commit mín. |
+|---|---:|---:|---:|---:|---:|---:|---:|---|---:|---|---:|---:|
+| `final-ss-perf-A1` (Base) | 13,22 | 75,62 | 74,6 | 100,2 | 129,4 (7,73) | 166,4 | 95 | 3763 / 29,3 | 65,29 (0,00) | 97,1 % / 46,7 W | 6.935 MiB | 2.082 MiB |
+| `final-ss-perf-B1` (Arch) | **14,89** | **67,15** | **66,9** | **98,8** | **120,9 (8,27)** | **154,2** | **84** | 3709 / 28,9 | **57,05 (4,21)** | 94,6 % / 47,4 W | **6.613 MiB** | **2.763 MiB** |
+| `final-ss-perf-A2` (Base) | 13,15 | 76,06 | 75,2 | 100,6 | 134,5 (7,43) | 312,7 | 80 | 3738 / 29,1 | 65,65 (0,00) | 94,5 % / 45,7 W | 6.832 MiB | 2.553 MiB |
+| `final-ss-perf-B2` (Arch) | **14,80** | **67,56** | **66,4** | **94,7** | **124,6 (8,03)** | **135,8** | **58** | 3745 / 27,5 | **57,35 (4,25)** | 96,1 % / 47,1 W | **6.595 MiB** | **2.862 MiB** |
+| `final-ss-perf-A3` (Base) | 13,66 | 73,19 | 73,8 | 97,2 | 125,8 (7,95) | 248,9 | 69 | 3780 / 29,0 | 64,18 (0,00) | 95,9 % / 45,2 W | 6.834 MiB | 2.782 MiB |
+| `final-ss-perf-B3` (Arch) | **15,28** | **65,47** | **64,8** | **95,7** | **122,4 (8,17)** | **145,7** | **61** | 3706 / 29,1 | **55,85 (3,74)** | 93,5 % / 52,1 W | **6.606 MiB** | **2.860 MiB** |
+| **Media A (3 corridas)** | **13,34** | **74,96** | **74,5** | **99,3** | **129,9 (7,70)** | **242,7** | **81,3** | 3760 / 29,1 | **65,04** | 95,8 % / 45,9 W | 6.867 MiB | 2.472 MiB |
+| **Media B (3 corridas)** | **14,99** | **66,73** | **66,0** | **96,4** | **122,6 (8,16)** | **145,2** | **67,7** | 3720 / 28,5 | **56,75 (4,07)** | 94,7 % / 48,9 W | **6.604 MiB** | **2.828 MiB** |
+| **Delta B vs A** | **+1,65 (+12,34 %)** | **-8,23 ms** | **-8,5 ms** | **-2,9 ms** | **-7,3 ms (+6,0 %)** | **-40,2 %** | **-16,8 %** | Escena igual | **-8,29 ms** | GPU más fresca | **-263 MiB** | **+356 MiB** |
+
+#### Serie S + DLSS Balanced y Serie X + DLSS Balanced (1440p, FG OFF)
+
+| Perfil / Corrida | FPS | Media ms | Mediana | p95 ms | p99 ms (1% low) | Worst ms | >100 ms | Ind / Prep | SubMs (SplitPre) | VRAM avg | Commit mín. |
+|---|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|
+| Series S Bal — `final-ss-bal-A` (Base) | 13,53 | 73,94 | 73,5 | 101,8 | 134,5 (7,43) | 173,1 | 95 | 3742 / 26,9 | 64,09 (0,00) | 6.969 MiB | 1.867 MiB |
+| **Series S Bal — `final-ss-bal-B` (Arch)** | **14,83 (+9,6 %)** | **67,43 (-6,51 ms)** | **66,5** | **92,9 (-8,9)** | **118,0 (8,47, +14 %)** | **145,7** | **46 (-51,6 %)** | 3766 / 27,3 | **57,09 (4,56)** | **6.668 MiB (-301)** | **2.318 MiB (+451)** |
+| Series X Bal — `final-sx-bal-A` (Base, intento 1) | *OOM warmup* | — | — | — | — | — | — | — | — | — | `E_OUTOFMEMORY` |
+| Series X Bal — `final-sx-bal-A2` (Base, intento 2) | 11,11 | 90,04 | 86,2 | 134,2 | 192,0 (5,21) | 216,2 | 236 | 4121 / 32,5 | 63,28 (0,00) | 7.930 MiB (saturada) | 687 MiB |
+| **Series X Bal — `final-sx-bal-B` (Arch)** | **11,67 (+5,0 %)** | **85,65 (-4,39 ms)** | **81,1** | **125,7 (-8,5)** | **175,6 (5,69, +9,2 %)** | **200,1** | 243 | 4176 / 32,5 | **59,82 (3,28)** | **7.536 MiB (-394)** | **1.128 MiB (+441)** |
+
+*(Nota metodológica: la referencia histórica `r5-ss-perf` de 15,42 FPS en Ronda 5 se midió antes de que el corte de escena alcanzara la vista pesada de `3.740–3.780` indirects y `29` envíos/frame; en igualdad estricta de escena, caché precalentada `Pend=0` y ventana `Warmup 25 s / Measure 60 s`, el salto real verificado de `rtx4060-arch-exp` sobre Ronda 5 es de **`13,34 → 14,99 FPS` (+12,34 %, -8,23 ms/frame)** en Series S Performance, **`13,53 → 14,83 FPS` (+9,6 %, -6,51 ms/frame)** en Series S Balanced y **`11,11 → 11,67 FPS` (+5,0 %, -4,39 ms/frame, -394 MiB VRAM)** en Series X Balanced, con **0 crashes, 0 TDR y 0 errores DXIL**.)*
+
+### 11.6 Evaluación honesta frente al objetivo de 30 FPS nativos (33,33 ms)
+
+- **Estado actual frente al presupuesto de 33,33 ms:**
+  - **GPU (Series S Perf):** `39,9 ms` en `VICTORY_GPU_TIMING=async` (ya a **~6,6 ms** de 33,33 ms tras eliminar `-4,7 ms` con `BINDLESS_ROOT_SRVS + INDIRECT_DATA_MERGE + RELAXED_ALIAS + SMART_BARRIERS`).
+  - **CPU `submitting` (Series S Perf):** **`56,75 ms`** (`-8,29 ms` sobre Ronda 5), todavía a **~23,4 ms** del presupuesto de 33,33 ms (`p95 = 96,4 ms`, 100 % de los frames por encima de 33,33 ms).
+  - **Espacio libre al cierre:** `C:` **2,77 GB libres**, `D:` **48,38 GB libres** (sin cambios de configuración de Windows).
+- **Por qué no se alcanzan aún 30 FPS nativos y qué se requiere para cerrar la brecha restante:**
+  1. **Reducir `submitting` de `56,7 ms` a `<28 ms` (-29 ms CPU):** El coste dominante ya no es la sobrecarga de llamadas D3D12 ni los preludes, sino el **modelo de coherencia de memoria unificada por copia espejo**: `refreshes` (`~17 ms`), `asking the write watch` (`~8,4 ms`), `planning card_steps` (`~7,7 ms`), `merge_under_writes` (`~6,5 ms`) y `card_take` (`~6,2 ms`). Bajar de ~30 ms exigirá sustituir copias CPU↔GPU de regiones completas (como el heap de 174 MiB refrescado 21×/frame) por un **índice real de páginas sucias impulsado por productor** (tanto CPU→GPU sin `GetWriteWatch` sobre cientos de MB como GPU→CPU por bitmaps de escritura UAV en lugar de 420 pases de hash/comparación) y/o **memoria compartida persistente (`CUSTOM_HEAP` / ReBAR)** para buffers de solo lectura/escritura frecuente.
+  2. **Reducir GPU de `39,9 ms` a `<30 ms` (-10 ms GPU):** Los dos bloques restantes son el **trabajo efectivo dentro de los 1.379 `ExecuteIndirect` restantes** (`23,2 ms`, que requeriría fusión por cohorte de mesh shaders / `Multi-Draw` a nivel de workgroup para eliminar sub-ocupación de los 24 SMs de Ada) y los **1.079 `dispatch` compute** (`11,2 ms`, donde la especialización P2 de Wave64→Wave32 en los 5–10 shaders compute más calientes puede recortar barreras LDS y tráfico de registros).
+- **Paquete listo para pruebas interactivas:** `<REPO_ROOT>\target\foxhound-windows-x64` (`victory.exe` `dist` + Fat LTO + PGO + Raptor Lake nativo) y `scripts/play-foxhound.ps1` actualizado en `rtx4060-arch-exp` con todos los switches ganadores activados por defecto.

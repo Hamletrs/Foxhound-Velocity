@@ -60,9 +60,20 @@ $settings = @{
     VICTORY_SUBMIT_SPLIT = '1'; VICTORY_ASK_FIRST = '1'; VICTORY_OFF_LINE = '1'
     # Write faults without the guards' lock (issue #8): title threads waited 13-17 ms a frame; 2-3 % faster
     VICTORY_FAULT_UNLOCKED = '1'
-    # Stores into guarded memory done beside the guard; blocks written again and again left open for 50 ms
-    # (2026-11-28: waits for the guards 8.7 -> 2.5 ms a frame, changes of protection 14.3 -> 8.7 ms)
-    VICTORY_STORE_BESIDE = '1'; VICTORY_GUARD_HOT = '50'
+    # Stores into guarded memory done beside the guard; on RTX 4060 Laptop + i7-13620H, VICTORY_GUARD_HOT=0
+    # cuts descriptor heap scans (-50%) and VICTORY_SEND_OWN traffic (-35%) while VICTORY_GUARD_FIRST=1
+    # offloads guard_ahead to a dedicated P-core thread in parallel with ask_once + card_steps (-1.6 to -4.6 ms).
+    VICTORY_STORE_BESIDE = '1'; VICTORY_GUARD_HOT = '0'; VICTORY_GUARD_FIRST = '1'
+    # Architectural optimizations (rtx4060-arch-exp, Ada Lovelace / Raptor Lake A/B-verified):
+    # - VICTORY_RELAXED_ALIAS=1: ID3D12Device10 zero-copy R32_UINT->R9G9B9E5 casting (-1.65 ms GPU, -260..394 MiB VRAM)
+    # - VICTORY_SMART_BARRIERS=1: enhanced D3D12_BARRIER_GROUP inspection (-74.2% redundant global UAV barriers)
+    # - VICTORY_BINDLESS_ROOT_SRVS=1 + VICTORY_INDIRECT_DATA_MERGE=1: bounds-safe ResourceDescriptorHeap root SRVs +
+    #   multi-record ExecuteIndirect batching (-69.4% ExecuteIndirect calls, -2.9 ms indirect GPU, total GPU 44.6->39.9 ms)
+    # - VICTORY_SPLIT_PRELUDE=1: offload D3D12 prelude command recording onto victory-send (-4.2 to -5.5 ms submitting)
+    # (VICTORY_COHERENCE_GEN=1 stays opt-in/off by default: -1.98 ms Ref but +3.18 ms Ask in dist PGO.)
+    VICTORY_RELAXED_ALIAS = '1'; VICTORY_SMART_BARRIERS = '1'
+    VICTORY_BINDLESS_ROOT_SRVS = '1'; VICTORY_INDIRECT_DATA_MERGE = '1'
+    VICTORY_SPLIT_PRELUDE = '1'
     # Descriptor heaps' records
     VICTORY_HEAP_SYNC_FIRST = '1'; VICTORY_SYNC_IN_PLACE = '1'; VICTORY_SPANS_QUICK = '1'; VICTORY_SYNC_FINE = '1'
     VICTORY_HEAP_SYNC_AT_SUBMIT = '1'
