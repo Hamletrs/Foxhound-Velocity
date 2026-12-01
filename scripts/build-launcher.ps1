@@ -4,12 +4,12 @@
 #   .\scripts\build-launcher.ps1 -Package              also builds victory.exe (profile dist: fat LTO, CGU=1, target-cpu=native for this PC)
 #   .\scripts\build-launcher.ps1 -Package -Portable    portable x86-64-v3 dist build
 #   .\scripts\build-launcher.ps1 -Package -PgoProfile target\pgo-data\merged.profdata   PGO-guided dist build
-param([switch]$Package, [switch]$Portable, [string]$PgoProfile)
+param([switch]$Package, [switch]$Portable, [string]$PgoProfile, [string]$PackageDir)
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
 $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if (-not (Test-Path $csc)) { throw "No $csc (the .NET Framework 4 compiler)." }
-$out = Join-Path $repo 'target\launcher'
+$out = if ($PackageDir) { Join-Path $PackageDir 'launcher-build' } else { Join-Path $repo 'target\launcher' }
 New-Item -ItemType Directory -Force $out | Out-Null
 $exe = Join-Path $out 'Foxhound.exe'
 & $csc -nologo -target:winexe -platform:x64 -optimize+ "-out:$exe" -r:System.dll -r:System.Drawing.dll -r:System.Windows.Forms.dll (Join-Path $repo 'launcher\Launcher.cs')
@@ -29,6 +29,12 @@ if ($Package) {
     }
     $env:RUSTFLAGS = $flags
     $prevCflags = $env:CFLAGS
+    $prevTemp = $env:TEMP
+    $prevTmp = $env:TMP
+    $buildTemp = Join-Path $repo 'target\build-temp'
+    New-Item -ItemType Directory -Force $buildTemp | Out-Null
+    $env:TEMP = $buildTemp
+    $env:TMP = $buildTemp
     if (-not $Portable) { $env:CFLAGS = '/arch:AVX2' }
     Push-Location $repo
     # (cargo writes its progress to the error stream: that must not end this script)
@@ -37,13 +43,14 @@ if ($Package) {
     finally {
         Pop-Location
         Remove-Item Env:RUSTFLAGS
+        $env:TEMP = $prevTemp
+        $env:TMP = $prevTmp
         if ($null -eq $prevCflags) { Remove-Item Env:CFLAGS -ErrorAction SilentlyContinue } else { $env:CFLAGS = $prevCflags }
         $ErrorActionPreference = 'Stop'
     }
     if ($built -ne 0) { throw 'the layer did not build' }
     $victory = Join-Path $repo 'target\dist\dist\victory.exe'
-    $dir = Join-Path $repo 'target\foxhound-windows-x64'
-    Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
+    $dir = if ($PackageDir) { $PackageDir } else { Join-Path $repo 'target\foxhound-windows-x64' }
     New-Item -ItemType Directory -Force $dir | Out-Null
     Copy-Item $exe, $victory $dir
     Copy-Item (Join-Path $repo 'launcher\README.txt') $dir
@@ -52,7 +59,7 @@ if ($Package) {
     $agility = Join-Path $repo 'agility\D3D12'
     if (Test-Path $agility) { Copy-Item -Recurse $agility $dir }
     $zip = "$dir.zip"
-    Remove-Item $zip -ErrorAction SilentlyContinue
-    Compress-Archive -Path (Join-Path $dir '*') -DestinationPath $zip
+    $packageFiles = Get-ChildItem -LiteralPath $dir | Where-Object Name -in 'Foxhound.exe','victory.exe','README.txt','LICENSE','D3D12'
+    Compress-Archive -LiteralPath $packageFiles.FullName -DestinationPath $zip -Force
     Get-ChildItem $dir, $zip | ForEach-Object { '{0,12:N0}  {1}  {2}' -f $_.Length, (Get-FileHash $_.FullName -Algorithm SHA256).Hash, $_.Name }
 }

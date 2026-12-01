@@ -527,11 +527,14 @@ namespace Foxhound
             // Stores of the title's into guarded memory done beside the guard, and blocks written again and again
             // left open for 50 ms (session opt1, 2026-11-28, 34 A/B phases: waits for the guards 8.7 -> 2.5 ms a
             // frame, changes of protection 14.3 -> 8.7 ms; on in every short launch after it, no fault seen).
-            "VICTORY_STORE_BESIDE=1", "VICTORY_GUARD_HOT=50",
+            "VICTORY_STORE_BESIDE=1",
             "VICTORY_HEAP_SYNC_FIRST=1", "VICTORY_SYNC_IN_PLACE=1", "VICTORY_SPANS_QUICK=1", "VICTORY_SYNC_FINE=1",
             "VICTORY_HEAP_SYNC_AT_SUBMIT=1", "VICTORY_HELPER_PRIORITY=1", "VICTORY_AMBIENT=0.8", "VICTORY_AMBIENT_AIR=1.5",
             "VICTORY_AMBIENT_SPECULAR=1", "VICTORY_EARLY_DEPTH=1", "VICTORY_LEAVE_OUT=02384a60fda6f2d0,731a39171b568298",
             "VICTORY_PIPELINE_BOOK=1",
+            "VICTORY_GUARD_HOT=0", "VICTORY_GUARD_FIRST=1",
+            "VICTORY_RELAXED_ALIAS=1", "VICTORY_SMART_BARRIERS=1",
+            "VICTORY_BINDLESS_ROOT_SRVS=1", "VICTORY_INDIRECT_DATA_MERGE=1", "VICTORY_SPLIT_PRELUDE=1",
         };
 
         // Switches that do not change a shader's translation: left out of the stamp that decides
@@ -566,7 +569,8 @@ namespace Foxhound
             string dir = s.Get("cache_dir", "");
             if (dir.Length > 0 && Directory.Exists(dir)) return dir;
             string envDir = Environment.GetEnvironmentVariable("VICTORY_CACHE_DIR") ?? "";
-            return envDir.Length > 0 && Directory.Exists(envDir) ? envDir : "";
+            if (envDir.Length > 0 && Directory.Exists(envDir)) return envDir;
+            return Directory.Exists(@"D:\FoxhoundCache") ? @"D:\FoxhoundCache" : "";
         }
 
         public static bool DlssUsable(Store s, Card card)
@@ -1449,6 +1453,7 @@ namespace Foxhound
         Process game;          // the running title
         Process tool;          // a preparing tool
         volatile bool cancelled;
+        volatile bool skippedWarmup;
         StreamWriter log;
         string logPath = "";
         IntPtr window = IntPtr.Zero;
@@ -1738,8 +1743,9 @@ namespace Foxhound
             env["VICTORY_GAME_DIR"] = Path.GetDirectoryName(exe);
             string console = Settings.SeriesS(store) ? "series-s" : "series-x";
             cancelled = false;
+            skippedWarmup = false;
             loading = new LoadingForm();
-            loading.Skipped += delegate { EndProcess(tool); };
+            loading.Skipped += delegate { skippedWarmup = true; EndProcess(tool); };
             loading.Cancelled += delegate { cancelled = true; EndProcess(tool); EndProcess(game); };
             loading.Show();
             Hide();
@@ -1811,7 +1817,7 @@ namespace Foxhound
                 Stage("Compiling pipelines", "Those earlier runs asked for. Seconds; much longer after an update of Foxhound or of the graphics driver.", -1, 0);
                 int known = -1;
                 Ui(delegate { if (loading != null) loading.CanSkip(true); });
-                RunTool("warm", toolEnv, prepLog, delegate(string line)
+                int warmCode = RunTool("warm --used", toolEnv, prepLog, delegate(string line)
                 {
                     Match k = Regex.Match(line, @"^(\d+) pipelines known");
                     if (k.Success) known = int.Parse(k.Groups[1].Value);
@@ -1826,6 +1832,11 @@ namespace Foxhound
                 });
                 Ui(delegate { if (loading != null) loading.CanSkip(false); });
                 if (cancelled) { Ui(delegate { BackToLauncher("Cancelled."); }); return; }
+                if (warmCode != 0 && !skippedWarmup)
+                {
+                    Ui(delegate { BackToLauncher("Pipeline preparation stopped. See prepare.log under Logs."); });
+                    return;
+                }
                 if (prepareOnly)
                 {
                     Ui(delegate { if (loading != null) { loading.Close(); loading = null; } Application.Exit(); });
@@ -1879,14 +1890,15 @@ namespace Foxhound
                 p.Start();
                 tool = p;
                 p.BeginOutputReadLine(); p.BeginErrorReadLine();
+                if (cancelled || (arguments == "warm --used" && skippedWarmup)) EndProcess(p);
                 p.WaitForExit();
                 tool = null;
                 return p.ExitCode;
             }
         }
 
-        // Ends a tool or the game. The processes `victory warm` starts end by themselves at their
-        // next line once the one that started them is gone.
+        // The warm coordinator owns the worker job. The next run checks that
+        // the entire job has exited before opening the game.
         static void EndProcess(Process p)
         {
             if (p == null) return;
@@ -1904,10 +1916,6 @@ namespace Foxhound
             if (cancelled) { BackToLauncher("Cancelled."); return; }
             try
             {
-                // The last 8 logs are kept.
-                string[] old = Directory.GetFiles(Store.LogDir, "foxhound-*.log");
-                Array.Sort(old, StringComparer.Ordinal);
-                for (int n = 0; n < old.Length - 7; n++) { try { File.Delete(old[n]); } catch (IOException) { } }
                 // A capture trigger left by an earlier run (the layer watches the file and does not remove it) would
                 // capture this run's first frame, and a run takes one capture: F2 then did nothing (2026-11-29).
                 try { File.Delete(Path.Combine(Settings.CaptureDir, "go")); } catch (IOException) { } catch (UnauthorizedAccessException) { }

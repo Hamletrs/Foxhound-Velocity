@@ -19,7 +19,7 @@
 # %LOCALAPPDATA%\victory\logs. Every VICTORY_... switch is described in a comment where the code reads it.
 param(
     [Parameter(Mandatory)][string]$Exe,
-    [ValidateSet('diag', 'release', 'dist')][string]$Build = 'release',
+    [ValidateSet('diag', 'release', 'dist')][string]$Build = 'dist',
     [switch]$SeriesS,
     # 1440: output and scene 2560x1440 (Series X, the image is patched); 1080to1440: scene 1920x1080 upscaled by
     # the title; 4k: the stock Series X output (3840x2160).
@@ -107,12 +107,15 @@ if ($Dlss -ne 'off') {
     }
 }
 if ($CacheDir) { $env:VICTORY_CACHE_DIR = $CacheDir }
+elseif (-not $env:VICTORY_CACHE_DIR -and (Test-Path -LiteralPath 'D:\FoxhoundCache' -PathType Container)) {
+    $env:VICTORY_CACHE_DIR = 'D:\FoxhoundCache'
+}
 if ($Fps -gt 0) { $settings.VICTORY_FRAME_INTERVAL_US = [string][int][math]::Round(1000000 / $Fps) }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 $console = if ($SeriesS) { 'series-s' } else { 'series-x' }
 
 $victory = Join-Path $repo "target\$Build\victory.exe"
-if ($Build -eq 'dist') { $victory = Join-Path $repo 'target\dist\dist\victory.exe' }
+if ($Build -eq 'dist') { $victory = Join-Path $repo 'target\foxhound-windows-x64\victory.exe' }
 if (-not (Test-Path $victory)) { Write-Host "No $victory. Build it first (README)."; return }
 if (-not (Test-Path -LiteralPath $Exe)) { Write-Host "No $Exe."; return }
 # A folder in place of the executable: the one .exe in it (of several, the one whose name begins with 'game').
@@ -138,15 +141,17 @@ if (-not $NoPrepare) {
         # Shaders: once per build and per set of switches (some change a translation; what is translated
         # already is found again, so a needless pass costs half a minute).
         $exeInfo = Get-Item $victory
-        $stamp = "$($exeInfo.Length) $($exeInfo.LastWriteTimeUtc.Ticks) $env:VICTORY_HOST_WAVE " + (($settings.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' ')
+        $stamp = "$victory $Exe $env:VICTORY_CACHE_DIR $($exeInfo.Length) $($exeInfo.LastWriteTimeUtc.Ticks) $env:VICTORY_HOST_WAVE " + (($settings.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' ')
         $stampFile = Join-Path $env:LOCALAPPDATA "victory\prepared-$Build.txt"
         if ((Get-Content $stampFile -Raw -ErrorAction SilentlyContinue) -ne $stamp) {
             Write-Host 'Translating the title''s shaders (once per build: a few minutes, up to 15 on a first install; it uses the processor, not the card)...'
             & $victory shaders (Split-Path -Parent $Exe) 2>&1 | ForEach-Object { $l = "$_"; if ($l -match '^\d+ shaders in the cache') { Write-Host "  $l" } elseif ($l -notmatch '^\d{4}-\d\d-\d\dT') { $l } } | Select-Object -Last 3
-            if ($LASTEXITCODE -eq 0) { [IO.File]::WriteAllText($stampFile, $stamp) }
+            if ($LASTEXITCODE -ne 0) { throw 'Shader preparation did not complete. See the diagnostic above.' }
+            [IO.File]::WriteAllText($stampFile, $stamp)
         }
         Write-Host 'Compiling the pipelines earlier runs asked for (seconds, or minutes after a new build or driver)...'
-        & $victory warm 2>&1 | ForEach-Object { $l = "$_"; if ($l -match '^\d+ of \d+') { Write-Host "  $l" } elseif ($l -notmatch '^\d{4}-\d\d-\d\dT') { $l } } | Select-Object -Last 2
+        & $victory warm --used 2>&1 | ForEach-Object { $l = "$_"; if ($l -match '^\d+ of \d+') { Write-Host "  $l" } elseif ($l -notmatch '^\d{4}-\d\d-\d\dT') { $l } } | Select-Object -Last 2
+        if ($LASTEXITCODE -ne 0) { throw 'Pipeline warmup did not complete. See the diagnostic above.' }
     } finally { Pop-Location; Remove-Item Env:VICTORY_HOST_WAVE -ErrorAction SilentlyContinue }
 }
 if ($PrepareOnly) { return }
@@ -182,13 +187,13 @@ if ($BenchmarkName) {
     } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $runDir 'settings.json') -Encoding UTF8
 }
 $writer = [IO.StreamWriter]::new($log, $false, [Text.UTF8Encoding]::new($false)); $writer.AutoFlush = $true
-$writer.WriteLine("# console=$console build=$Build switches: " + (($settings.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '))
+$writer.WriteLine("# console=$console build=$Build binary=$victory cache=$env:VICTORY_CACHE_DIR switches: " + (($settings.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '))
 Write-Host "Log: $log"
 Push-Location $repo   # victory.toml is read from here
 try { & $victory run $Exe --console $console --execute 2>&1 | ForEach-Object { $line = "$_"; $writer.WriteLine($line); $line } }
 finally { Pop-Location; $writer.Dispose() }
+if ($LASTEXITCODE -ne 0) { throw "Game process exited with $LASTEXITCODE. See $log" }
 if ($BenchmarkName) {
-    if ($LASTEXITCODE -ne 0) { throw "Game process exited with $LASTEXITCODE. See $log" }
     if ($Build -eq 'diag' -and -not (Test-Path -LiteralPath $trace -PathType Leaf)) {
         throw "Timeline missing. Keep the scene running through the capture window. See $log"
     }
