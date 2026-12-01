@@ -35,4 +35,13 @@ Al iniciar la auditoría había **1,98 GiB libres en C:** y **47,20 GiB en D:**.
 | `%LOCALAPPDATA%\CrashDumps\victory.exe.21412.dmp` | 160 MiB | Volcado anterior. Eliminable si se da por cerrado su diagnóstico. |
 | `%LOCALAPPDATA%\CrashDumps\victory.exe.33264.dmp` | 162 MiB | Volcado del OOM investigado. Candidato opcional si se renuncia a analizar su pila de asignación. |
 
-Recuperación estimada de **322 MiB en C:** y **4,03 GiB en D:** antes de contar duplicados individuales de shaders. La apertura exclusiva de los archivos enumerados se completó sin conflictos. **Espacio efectivamente liberado en esta fase: 0 bytes en ambos discos.** Antes de cada eliminación autorizada, volver a comprobar tamaño, rutas resueltas, procesos y apertura exclusiva de los archivos. Registrar el espacio libre antes y después, además de los bytes lógicos retirados.
+## Limpieza realizada el 1 de diciembre de 2026
+
+Tras la autorización se retiraron los seis directorios regenerables enumerados en D: y el volcado antiguo `victory.exe.21412.dmp` en C:. Se comprobó la apertura exclusiva de cada archivo y la ausencia de procesos de FoxHound y de compilación antes de retirar los candidatos. Se conserva `victory.exe.33264.dmp` para investigar el fallo de memoria.
+
+| Disco | Bytes lógicos retirados | Espacio libre antes | Espacio libre después | Aumento medido |
+|---|---:|---:|---:|---:|
+| C: | 168.230.846 | 2.177.884.160 | 2.346.049.536 | 168.165.376 bytes |
+| D: | 4.327.014.417 | 49.699.377.152 | 53.733.830.656 | 4.034.453.504 bytes |
+
+La huella del binario instalado coincidió con la del paquete de estabilidad. Se verificó la presencia de los perfiles PGO, el ejecutable de referencia y el volcado reciente. Después de la limpieza, `warm --used` abrió `D:\FoxhoundCache`, reconoció las 83.845 claves de la huella `b777b801da12f91f` y reportó cero pendientes.
