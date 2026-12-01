@@ -98,6 +98,11 @@ impl Placed {
         let mut there = vec![0u8; self.len];
         (read_into(self.dst as *const u8, &mut there) && there == bytes).then_some(bytes)
     }
+
+    /// Whether this copy reads its source on the CPU during submission preparation.
+    pub(super) fn reads_from_cpu(&self) -> bool {
+        self.from.is_some()
+    }
 }
 
 /// Whether a copy waits for flights before its submission is prepared: not;
@@ -107,24 +112,6 @@ pub(super) enum Waits {
     No,
     ForReaders,
     Yes,
-}
-
-/// Whether a step of `runs` reads one of `ranges` on the CPU.
-pub(super) fn read_by(runs: &[&HostList], mut ranges: Vec<(usize, usize)>) -> bool {
-    join_ranges(&mut ranges, []);
-    runs.iter().any(|list| {
-        list.deferred().copies.iter().any(|step| match step {
-            &Step::Copy(_, src, len) | &Step::Fill(_, src, len, _) => touches(&ranges, src, src + len),
-            Step::Texture(staging) => {
-                let (at, len) = staging.memory();
-                touches(&ranges, at, at + len)
-            }
-            &Step::Plane((at, len), _) => touches(&ranges, at, at.saturating_add(len)),
-            Step::Host(_, (from, to)) => touches(&ranges, *from, *to),
-            Step::Placed(p) => p.from.is_some() && touches(&ranges, p.src, p.src + p.len),
-            _ => false,
-        })
-    })
 }
 
 /// Everything recorded so far is done, and seen, before what follows.

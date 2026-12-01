@@ -3861,8 +3861,12 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
     if written.is_empty() {
         return None;
     }
-    // Destinations of copies at their place, if a step reads them.
+    // Destinations of copies at their place, if a later step reads them.
     let mut placed: Vec<(usize, usize)> = Vec::new();
+    let mut placed_read = false;
+    let reads_placed = |placed: &[(usize, usize)], start: usize, end: usize| {
+        !placed.is_empty() && placed.iter().any(|&(a, b)| a < end && start < b)
+    };
     for list in runs {
         for step in &list.deferred().copies {
             match step {
@@ -3879,6 +3883,7 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                         }
                         return Some(WHY_READ);
                     }
+                    placed_read |= reads_placed(&placed, src, src + len);
                 }
                 &Step::Fill(_, src, len, _) => {
                     if read_blocked(written, src, len) {
@@ -3889,6 +3894,7 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                         }
                         return Some(WHY_READ);
                     }
+                    placed_read |= reads_placed(&placed, src, src + len);
                 }
                 Step::Texture(staging) => {
                     let (at, len) = staging.memory();
@@ -3900,6 +3906,7 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                         }
                         return Some(WHY_READ);
                     }
+                    placed_read |= reads_placed(&placed, at, at + len);
                 }
                 &Step::Plane((at, len), _) => {
                     if touches(written, at, at.saturating_add(len)) {
@@ -3910,25 +3917,34 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                         }
                         return Some(WHY_READ);
                     }
+                    placed_read |= reads_placed(&placed, at, at.saturating_add(len));
                 }
                 Step::Run(_) => return Some(WHY_RUN),
-                Step::Placed(p) => match p.waits(written) {
-                    place::Waits::No => {}
-                    place::Waits::ForReaders => placed.push((p.dst, p.dst + p.len)),
-                    place::Waits::Yes => {
-                        if count {
-                            LATE_STATS[15].fetch_add(1, Ordering::Relaxed);
-                            #[cfg(feature = "diagnostics")]
-                            blame("a buffer copy at its place", written, p.src, p.len);
-                        }
-                        return Some(WHY_READ);
+                Step::Placed(p) => {
+                    if p.reads_from_cpu() {
+                        placed_read |= reads_placed(&placed, p.src, p.src + p.len);
                     }
-                },
-                Step::Refresh(..) | Step::GpuWrite(..) | Step::Host(..) => {}
+                    match p.waits(written) {
+                        place::Waits::No => {}
+                        place::Waits::ForReaders => placed.push((p.dst, p.dst + p.len)),
+                        place::Waits::Yes => {
+                            if count {
+                                LATE_STATS[15].fetch_add(1, Ordering::Relaxed);
+                                #[cfg(feature = "diagnostics")]
+                                blame("a buffer copy at its place", written, p.src, p.len);
+                            }
+                            return Some(WHY_READ);
+                        }
+                    }
+                }
+                Step::Host(_, (from, to)) => {
+                    placed_read |= reads_placed(&placed, *from, *to);
+                }
+                Step::Refresh(..) | Step::GpuWrite(..) => {}
             }
         }
     }
-    (!placed.is_empty() && place::read_by(runs, placed)).then_some(WHY_READ)
+    placed_read.then_some(WHY_READ)
 }
 
 /// With flights in the air, after the submission's write-watch asking:
@@ -6989,7 +7005,13 @@ impl Host {
         // One write-watch asking for everything the submission refreshes
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
         if crate::watch::once() {
-            batch.copy_spans(runs);
+            if asked_first.is_some() {
+                if let Some(own) = &own {
+                    batch.extend_copy_spans(&[own.list()]);
+                }
+            } else {
+                batch.copy_spans(runs);
+            }
             let Batch { spans, ranges, .. } = &mut batch;
             ranges.clear();
             ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
@@ -9854,6 +9876,11 @@ impl Batch {
     fn copy_spans(&mut self, runs: &[&HostList]) {
         self.spans.clear();
         self.spans_at.clear();
+        self.extend_copy_spans(runs);
+    }
+
+    /// Merges the refreshed spans of `runs` into `self.spans`.
+    fn extend_copy_spans(&mut self, runs: &[&HostList]) {
         // (Most come several times on end.)
         let mut last = (0, 0);
         for list in runs {

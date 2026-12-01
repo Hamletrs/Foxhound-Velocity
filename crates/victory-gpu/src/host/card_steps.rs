@@ -199,10 +199,15 @@ fn placed_read_on_cpu(does: &[Does], written: &[(usize, usize)]) -> bool {
             return false;
         }
         let to = (dst, dst + len);
-        does.iter().enumerate().any(|(i, r)| match *r {
+        // Only steps behind this copy in the submission would read its missing
+        // destination bytes from title memory; steps ahead of `p` run before
+        // the copy and expect the bytes already in title memory (or are taken
+        // on the card ahead of it).
+        does[p + 1..].iter().any(|r| match *r {
             Does::Read { from, to: end, .. } => meet((from, end), to),
-            Does::Copy { src, len: n, .. } | Does::Fill { src, len: n, .. } => meet((src, src + n), to),
-            Does::Placed { src, len: n, .. } => i != p && meet((src, src + n), to),
+            Does::Copy { src, len: n, .. }
+            | Does::Fill { src, len: n, .. }
+            | Does::Placed { src, len: n, .. } => meet((src, src + n), to),
             _ => false,
         })
     })
@@ -1680,6 +1685,41 @@ mod tests {
         ];
         assert_eq!(read_behind_placed(&mut does, &[(0x1000, 0x1200)]), 1);
         assert!(matches!(does[2], Does::Fill { src: 0x7080, .. }));
+    }
+
+    #[test]
+    fn placed_read_on_cpu_checks_only_steps_behind_placed() {
+        let placed = Does::Placed { dst: 0x1000, src: 0x9000, len: 0x200 };
+        let written = [(0x1000, 0x1200)];
+        // Steps ahead of `placed` run before it and expect the pre-copy bytes.
+        let ahead = [
+            Does::Fill { src: 0x1000, len: 0x100, asked: true, to: true },
+            Does::Read { from: 0x1040, to: 0x1080, asked: false },
+            Does::Copy { dst: 0x5000, src: 0x1080, len: 0x40, asked: false },
+            Does::Placed { dst: 0x6000, src: 0x10c0, len: 0x40 },
+            placed,
+        ];
+        assert!(!placed_read_on_cpu(&ahead, &written));
+
+        // Steps behind `placed` reading its destination must still refuse.
+        for reader in [
+            Does::Read { from: 0x1040, to: 0x1080, asked: false },
+            Does::Copy { dst: 0x5000, src: 0x1080, len: 0x40, asked: false },
+            Does::Fill { src: 0x1080, len: 0x40, asked: false, to: false },
+            Does::Placed { dst: 0x6000, src: 0x10c0, len: 0x40 },
+        ] {
+            assert!(placed_read_on_cpu(&[placed, reader], &written), "{reader:?}");
+        }
+
+        // Once `read_behind_placed` redirects the fill behind `placed`, a fill
+        // ahead of `placed` does not cause a false refusal.
+        let mut mixed = vec![
+            Does::Fill { src: 0x1000, len: 0x100, asked: true, to: true },
+            placed,
+            Does::Fill { src: 0x1080, len: 0x100, asked: true, to: true },
+        ];
+        assert_eq!(read_behind_placed(&mut mixed, &written), 1);
+        assert!(!placed_read_on_cpu(&mixed, &written));
     }
 
     #[test]
