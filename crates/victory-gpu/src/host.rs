@@ -9271,6 +9271,7 @@ impl HostList {
                     // submission's one asking ends, later refreshes ask anew.
                     if matches!(step, Step::Run(_)) {
                         crate::watch::ask_once_end();
+                        batch.ahead_ranges.clear();
                     }
                     #[cfg(feature = "diagnostics")]
                     {
@@ -9802,6 +9803,9 @@ struct Batch {
     /// [`Batch::refresh_front`]'s walk over the steps.
     ranges: Vec<(usize, usize)>,
     touches: Vec<Touch>,
+    /// Snapshot of `watch::ahead` ranges for lock-free `fast_clean` checks
+    /// (`VICTORY_COHERENCE_GEN=1`).
+    ahead_ranges: Vec<(usize, usize)>,
 }
 
 thread_local! {
@@ -10045,6 +10049,7 @@ impl Batch {
         self.spans_at.clear();
         self.ranges.clear();
         self.touches.clear();
+        self.ahead_ranges.clear();
         SPARE_BATCH.set(Some(self));
     }
 
@@ -10193,7 +10198,10 @@ impl Batch {
             self.index.insert(std::sync::Arc::as_ptr(&moved.0) as usize, at);
         }
         let started = std::time::Instant::now();
-        if !(crate::watch::light() && shadow.nothing_new(from, to - from)) {
+        let clean = crate::watch::light()
+            && ((crate::watch::coherence_gen() && shadow.fast_clean(&self.ahead_ranges, from, to - from))
+                || shadow.nothing_new(from, to - from));
+        if !clean {
             Self::update(&shadow, from, to);
         }
         let ns = started.elapsed().as_nanos() as u64;
@@ -10290,26 +10298,56 @@ impl Batch {
             GAPS[3].fetch_add(by.len() as u64, Ordering::Relaxed);
         }
         let found = front_spans(self.touches.drain(..));
-        let spans: Vec<_> = found
-            .into_iter()
-            .filter_map(|(key, from, to)| Some((self.spans.get(*self.spans_at.get(&key)?)?.0.clone(), from, to)))
-            .collect();
-        self.front = true;
-        for (shadow, from, to) in &spans {
-            self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
-        }
-        FLUSHES[0].fetch_add(1, Ordering::Relaxed);
-        FLUSHES[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
-        let _flush = crate::timeline::span("refreshes of copies");
+        let use_gen = crate::watch::coherence_gen() && crate::watch::light();
+        let p0 = crate::indirect::merge::p0_census();
         let started = std::time::Instant::now();
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
+        if use_gen {
+            self.ahead_ranges = crate::watch::ahead_snapshot();
+        }
+        let mut total_found = 0usize;
+        let mut fast_skipped = 0u64;
+        let mut spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = if use_gen {
+            Vec::with_capacity(found.len().min(256))
+        } else {
+            Vec::with_capacity(found.len())
+        };
+        for (key, from, to) in found {
+            let Some(&idx) = self.spans_at.get(&key) else {
+                continue;
+            };
+            let Some((shadow, _, _)) = self.spans.get(idx) else {
+                continue;
+            };
+            total_found += 1;
+            self.ahead.insert(key, (from, to));
+            if use_gen && shadow.fast_clean(&self.ahead_ranges, from, to - from) {
+                fast_skipped += 1;
+                if p0 {
+                    p0_note_refresh(shadow, from, to, true);
+                }
+                continue;
+            }
+            spans.push((shadow.clone(), from, to));
+        }
+        self.front = true;
+        FLUSHES[0].fetch_add(1, Ordering::Relaxed);
+        FLUSHES[1].fetch_add(total_found as u64, Ordering::Relaxed);
+        if fast_skipped > 0 {
+            FLUSHES[2].fetch_add(fast_skipped, Ordering::Relaxed);
+        }
+        let _flush = crate::timeline::span("refreshes of copies");
+        if spans.is_empty() && due.is_empty() {
+            let took = started.elapsed().as_micros() as u64;
+            PREPARING[0].fetch_add(took, Ordering::Relaxed);
+            SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            return;
+        }
         // Those known to copy nothing are said so here, unless they are very
         // many: then beside the others.
         const FEW: usize = 256;
-        let mut spans = spans;
         let many = spans.len() > FEW;
-        let p0 = crate::indirect::merge::p0_census();
-        if !many {
+        if !many && !spans.is_empty() {
             let all = spans.len();
             {
                 let j = crate::watch::read_journal();
@@ -10323,17 +10361,28 @@ impl Batch {
             }
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
         }
+        if spans.is_empty() && due.is_empty() {
+            let took = started.elapsed().as_micros() as u64;
+            PREPARING[0].fetch_add(took, Ordering::Relaxed);
+            SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            return;
+        }
         let ahead = !crate::watch::kept() && spans.len() > 1;
         if ahead {
             let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
             crate::watch::ask_ahead(&ranges);
         }
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
+        let chunk = if use_gen && !many {
+            if spans.len() <= 64 { 1 } else { 4 }
+        } else {
+            32
+        };
         crate::shadow::wide_chunks(
             due.len(),
             move |i| due[i].refresh(),
             spans.len(),
-            32,
+            chunk,
             move |start, end| {
                 let mut need = [0usize; 32];
                 let mut need_len = 0usize;
@@ -10485,7 +10534,29 @@ impl Batch {
         // once a frame: on the threads, below.)
         const FEW: usize = 256;
         let light = crate::watch::light();
+        let use_gen = light && crate::watch::coherence_gen();
         let p0 = crate::indirect::merge::p0_census();
+        if use_gen && !self.refreshes.is_empty() {
+            if self.ahead_ranges.is_empty() && crate::watch::kept() {
+                self.ahead_ranges = crate::watch::ahead_snapshot();
+            }
+            let started = std::time::Instant::now();
+            let all = self.refreshes.len();
+            let ahead_ranges = &self.ahead_ranges;
+            self.refreshes.retain(|(shadow, from, to)| {
+                let empty = shadow.fast_clean(ahead_ranges, *from, *to - *from);
+                if empty && p0 {
+                    p0_note_refresh(shadow, *from, *to, true);
+                }
+                !empty
+            });
+            PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
+            if self.refreshes.is_empty() {
+                self.refresh_textures();
+                return;
+            }
+        }
         if light && self.refreshes.len() <= FEW {
             let started = std::time::Instant::now();
             let all = self.refreshes.len();
@@ -10501,6 +10572,10 @@ impl Batch {
             }
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
+        }
+        if self.refreshes.is_empty() {
+            self.refresh_textures();
+            return;
         }
         // One write-watch asking for the copies that lie close together,
         // not one per copy.
@@ -10535,11 +10610,16 @@ impl Batch {
             if light {
                 let refreshes = std::mem::take(&mut self.refreshes);
                 let many = refreshes.len() > FEW;
+                let chunk = if use_gen && !many {
+                    if refreshes.len() <= 64 { 1 } else { 4 }
+                } else {
+                    64
+                };
                 crate::shadow::wide_chunks(
                     merged_due.len(),
                     move |i| merged_due[i].refresh(),
                     refreshes.len(),
-                    64,
+                    chunk,
                     move |start, end| {
                         let mut need = [0usize; 64];
                         let mut need_len = 0usize;

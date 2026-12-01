@@ -55,6 +55,73 @@ impl Copied {
     }
 }
 
+/// Lock-free 2-slot seqlock mirror of `(from, to, at)` ranges verified
+/// up-to-date AFTER `Shadow::take_all` finished copying their bytes.
+/// Writers are serialized under `Shadow::copied`; readers take no locks.
+struct CleanStamp {
+    seq: AtomicU64,
+    slots: [[AtomicU64; 3]; 2],
+}
+
+impl CleanStamp {
+    fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            slots: [const { [const { AtomicU64::new(0) }; 3] }; 2],
+        }
+    }
+
+    fn record(&self, from: usize, to: usize, now: u64) {
+        let s = self.seq.load(Ordering::Relaxed);
+        self.seq.store(s.wrapping_add(1), Ordering::Release);
+        std::sync::atomic::fence(Ordering::Release);
+        let cur0_at = self.slots[0][2].load(Ordering::Relaxed);
+        if now >= cur0_at {
+            self.slots[0][0].store(from as u64, Ordering::Relaxed);
+            self.slots[0][1].store(to as u64, Ordering::Relaxed);
+            self.slots[0][2].store(now, Ordering::Relaxed);
+        }
+        let cur1_from = self.slots[1][0].load(Ordering::Relaxed);
+        let cur1_to = self.slots[1][1].load(Ordering::Relaxed);
+        let cur1_at = self.slots[1][2].load(Ordering::Relaxed);
+        let new_len = to.saturating_sub(from) as u64;
+        let cur1_len = cur1_to.saturating_sub(cur1_from);
+        if cur1_at == 0 || new_len > cur1_len || (new_len == cur1_len && now >= cur1_at) {
+            self.slots[1][0].store(from as u64, Ordering::Relaxed);
+            self.slots[1][1].store(to as u64, Ordering::Relaxed);
+            self.slots[1][2].store(now, Ordering::Relaxed);
+        }
+        self.seq.store(s.wrapping_add(2), Ordering::Release);
+    }
+
+    #[inline]
+    fn since(&self, from: usize, to: usize) -> u64 {
+        let s1 = self.seq.load(Ordering::Acquire);
+        if s1 == 0 || (s1 & 1) != 0 {
+            return 0;
+        }
+        let a0 = self.slots[0][0].load(Ordering::Relaxed);
+        let b0 = self.slots[0][1].load(Ordering::Relaxed);
+        let t0 = self.slots[0][2].load(Ordering::Relaxed);
+        let a1 = self.slots[1][0].load(Ordering::Relaxed);
+        let b1 = self.slots[1][1].load(Ordering::Relaxed);
+        let t1 = self.slots[1][2].load(Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Acquire);
+        if self.seq.load(Ordering::Relaxed) != s1 {
+            return 0;
+        }
+        let (f, e) = (from as u64, to as u64);
+        let mut best = 0u64;
+        if t0 != 0 && a0 <= f && e <= b0 {
+            best = best.max(t0);
+        }
+        if t1 != 0 && a1 <= f && e <= b1 {
+            best = best.max(t1);
+        }
+        best
+    }
+}
+
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
     /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
@@ -74,6 +141,8 @@ pub(crate) struct Shadow {
     /// Per page of title memory from `start`'s on: the write-watch asking
     /// after which it was last copied (0: never), plus two ranges taken whole.
     copied: Mutex<Copied>,
+    /// Lock-free clean-generation stamp for `VICTORY_COHERENCE_GEN=1`.
+    clean: CleanStamp,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
@@ -3864,6 +3933,7 @@ impl Shadow {
             start,
             len,
             copied: Mutex::new(Copied::new(pages as usize)),
+            clean: CleanStamp::new(),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
             has_pending: std::sync::atomic::AtomicBool::new(false),
@@ -4760,7 +4830,14 @@ impl Shadow {
         }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let ranged = Self::ranged_in(&copied.ranged, from, to);
-        let same = crate::watch::nothing_new_in(j, from, to, start / PAGE, &copied.pages, ranged, copied.unseen == 0);
+        let verified = crate::watch::nothing_new_in_at(j, from, to, start / PAGE, &copied.pages, ranged, copied.unseen == 0);
+        let same = verified.is_some();
+        if let Some(at) = verified
+            && crate::watch::coherence_gen()
+            && self.clean.since(from, to) < at
+        {
+            self.clean.record(from, to, at);
+        }
         #[cfg(feature = "diagnostics")]
         if same {
             use crate::copystat::{C, add};
@@ -4776,6 +4853,67 @@ impl Shadow {
         ranged.iter().filter(|r| r.0 <= from && to <= r.1).map(|r| r.2).max().unwrap_or(0)
     }
 
+    /// Lock-free check (`VICTORY_COHERENCE_GEN=1`) that `[address, address + len)`
+    /// has no writes newer than the last completed copy of a covering range,
+    /// without acquiring `JOURNAL` or `self.copied`. Returns `false` conservatively
+    /// whenever the exact path must decide.
+    pub(crate) fn fast_clean(&self, ahead: &[(usize, usize)], address: usize, len: usize) -> bool {
+        if self.place.is_some() {
+            return true;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), (address + len).min(end));
+        if from >= to {
+            return true;
+        }
+        if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
+            return false;
+        }
+        if self.has_pending.load(Ordering::Acquire) {
+            return false;
+        }
+        let since = self.clean.since(from, to);
+        if since == 0 {
+            return false;
+        }
+        if !crate::watch::range_covered(ahead, from, to) {
+            return false;
+        }
+        if !crate::watch::gen_unchanged(from, to, since) {
+            return false;
+        }
+        if crate::watch::coherence_verify() {
+            let j = crate::watch::read_journal();
+            if !self.nothing_new_in(&j, address, len) {
+                let covered_after = crate::watch::range_covered(ahead, from, to);
+                if covered_after {
+                    static MISMATCH: AtomicU64 = AtomicU64::new(0);
+                    let n = MISMATCH.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n <= 16 || n.is_power_of_two() {
+                        tracing::error!(
+                            n,
+                            copy = self.id,
+                            start = format_args!("{:#x}", self.start),
+                            len = self.len,
+                            from = format_args!("{from:#x}"),
+                            to = format_args!("{to:#x}"),
+                            since,
+                            "VICTORY_COHERENCE_VERIFY mismatch: fast_clean returned true but nothing_new_in returned false while still covered"
+                        );
+                    }
+                }
+                return false;
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            use crate::copystat::{C, add};
+            add(C::Checked, (to - from) as u64);
+            add(C::Unchanged, (to - from) as u64);
+        }
+        true
+    }
+
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
@@ -4788,10 +4926,14 @@ impl Shadow {
                 // (A range whose blocks rest after a write has no guard now.)
                 let guarded = self.watched.load(Ordering::Relaxed) == GUARDED || crate::watch::guarded(from, to);
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
-                Some(self.plan_stale(from, to, now, written))
+                Some((now, self.plan_stale(from, to, now, written)))
             });
-            if let Some(runs) = planned {
+            if let Some((now, runs)) = planned {
                 let copied = self.take_all(runs);
+                if crate::watch::coherence_gen() && crate::watch::light() {
+                    let _guard = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                    self.clean.record(from, to, now);
+                }
                 self.refresh_check(from, to);
                 #[cfg(feature = "diagnostics")]
                 {
@@ -7387,6 +7529,24 @@ mod exact_tests {
         }
         assert_eq!(store.snapshot().0, 8);
         assert_eq!(store.stats[1].load(Ordering::Relaxed) + store.stats[2].load(Ordering::Relaxed), 8);
+    }
+
+    #[test]
+    fn clean_stamp_preserves_widest_and_latest_ranges() {
+        let stamp = super::CleanStamp::new();
+        assert_eq!(stamp.since(0x1000, 0x2000), 0);
+        // Full 4 MiB range verified at epoch 100.
+        stamp.record(0x1000_0000, 0x1040_0000, 100);
+        assert_eq!(stamp.since(0x1000_0000, 0x1040_0000), 100);
+        assert_eq!(stamp.since(0x1001_0000, 0x1002_0000), 100);
+        assert_eq!(stamp.since(0x1000_0000, 0x1050_0000), 0);
+        // Narrow subrange updated at epoch 120 preserves widest range at epoch 100.
+        stamp.record(0x1001_0000, 0x1002_0000, 120);
+        assert_eq!(stamp.since(0x1001_0000, 0x1002_0000), 120);
+        assert_eq!(stamp.since(0x1000_0000, 0x1040_0000), 100);
+        // Full range re-verified at epoch 130 advances widest slot too.
+        stamp.record(0x1000_0000, 0x1040_0000, 130);
+        assert_eq!(stamp.since(0x1000_0000, 0x1040_0000), 130);
     }
 }
 

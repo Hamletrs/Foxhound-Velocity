@@ -45,14 +45,117 @@ fn bump_mapping_epoch() {
     MAPPING_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
+/// Reversible opt-in Phase 2 region/generation coherence fast path
+/// (`VICTORY_COHERENCE_GEN=1`). Eliminates lock-and-journal visits on clean
+/// shadows via lock-free page/region write generations and range-selective
+/// `AskCache` invalidation.
+pub(crate) fn coherence_gen() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COHERENCE_GEN").is_some_and(|v| v == "1"))
+}
+
+/// Cross-check mode (`VICTORY_COHERENCE_VERIFY=1`): whenever `fast_clean`
+/// claims a shadow is clean, also checks `nothing_new_in` and logs an error
+/// on any discrepancy.
+pub(crate) fn coherence_verify() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COHERENCE_VERIFY").is_some_and(|v| v == "1"))
+}
+
+/// 128 TiB in 4 GiB pieces (`1 << 15`).
+const GEN_PIECES: usize = 1 << 15;
+
+/// Lock-free two-level table of write generations (`u64`) for the 128 TiB
+/// address space, lazily allocated in chunks and never freed.
+struct GenTable<const CHUNK: usize>([std::sync::atomic::AtomicPtr<std::sync::atomic::AtomicU64>; GEN_PIECES]);
+
+impl<const CHUNK: usize> GenTable<CHUNK> {
+    const fn new() -> Self {
+        Self([const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; GEN_PIECES])
+    }
+
+    #[inline]
+    fn piece(&self, index: usize) -> Option<&[std::sync::atomic::AtomicU64]> {
+        let ptr = self.0.get(index / CHUNK)?.load(std::sync::atomic::Ordering::Acquire);
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `ptr` was created by `bump` from a boxed slice of length `CHUNK` and is never freed.
+        Some(unsafe { std::slice::from_raw_parts(ptr, CHUNK) })
+    }
+
+    #[inline]
+    fn get(&self, index: usize) -> u64 {
+        self.piece(index)
+            .map_or(0, |slice| slice[index % CHUNK].load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    fn bump(&self, index: usize, value: u64) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let Some(place) = self.0.get(index / CHUNK) else {
+            return;
+        };
+        let mut ptr = place.load(Ordering::Acquire);
+        if ptr.is_null() {
+            let mut vec = Vec::with_capacity(CHUNK);
+            vec.resize_with(CHUNK, || AtomicU64::new(0));
+            let boxed = vec.into_boxed_slice();
+            let raw = Box::into_raw(boxed) as *mut AtomicU64;
+            match place.compare_exchange(std::ptr::null_mut(), raw, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => ptr = raw,
+                Err(existing) => {
+                    // SAFETY: just allocated with length `CHUNK` and lost the race.
+                    drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(raw, CHUNK)) });
+                    ptr = existing;
+                }
+            }
+        }
+        // SAFETY: `ptr` points to a live leaked slice of length `CHUNK`.
+        let slice = unsafe { std::slice::from_raw_parts(ptr, CHUNK) };
+        slice[index % CHUNK].fetch_max(value, Ordering::Release);
+    }
+}
+
+/// 64 KiB page write generations (`65,536` pages per 4 GiB VA piece).
+static PAGE_GEN: GenTable<{ 1 << 16 }> = GenTable::new();
+/// 4 MiB super-region write generations (`1,024` regions per 4 GiB VA piece; `page >> 6`).
+static REGION_GEN: GenTable<{ 1 << 10 }> = GenTable::new();
+/// Global invalidation floor bumped on unbounded frees (`title_memory_freed(..., 0)`).
+static GLOBAL_INVAL_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+fn bump_page_gen(page: usize, now: u64) {
+    PAGE_GEN.bump(page, now);
+    REGION_GEN.bump(page >> 6, now);
+}
+
+fn bump_range_gen(at: usize, len: usize) {
+    if !coherence_gen() {
+        return;
+    }
+    let now = next_asking();
+    if len == 0 || len > (256 << 20) {
+        GLOBAL_INVAL_GEN.fetch_max(now, std::sync::atomic::Ordering::AcqRel);
+        return;
+    }
+    let first = at / PAGE;
+    let last = at.saturating_add(len).div_ceil(PAGE);
+    for page in first..last {
+        bump_page_gen(page, now);
+    }
+}
+
 struct AskCache {
     epoch: u64,
+    /// Revision bumped whenever range-selective invalidation removes entries
+    /// (used when `coherence_gen()` is enabled).
+    rev: u64,
     /// Proven reservation split boundaries (page numbers where `ask_run` had
     /// to split between two distinct reservations).
-    splits: BTreeSet<usize>,
+    splits: std::sync::Arc<BTreeSet<usize>>,
     /// Single page ranges `(first, last)` that `GetWriteWatch` refused
     /// (non-write-watched / view / uncommitted spans).
-    refused: HashSet<(usize, usize)>,
+    refused: std::sync::Arc<HashSet<(usize, usize)>>,
 }
 
 fn ask_cache() -> std::sync::MutexGuard<'static, AskCache> {
@@ -61,12 +164,54 @@ fn ask_cache() -> std::sync::MutexGuard<'static, AskCache> {
         .get_or_init(|| {
             Mutex::new(AskCache {
                 epoch: 0,
-                splits: BTreeSet::new(),
-                refused: HashSet::new(),
+                rev: 1,
+                splits: std::sync::Arc::new(BTreeSet::new()),
+                refused: std::sync::Arc::new(HashSet::new()),
             })
         })
         .lock()
         .unwrap_or_else(|e| e.into_inner())
+}
+
+/// Invalidates only `AskCache` entries overlapping `[at, at + len)` (or all
+/// entries when `len == 0`) so unrelated tile remaps do not wipe learned
+/// reservation splits and refused ranges.
+fn invalidate_ask_cache(at: usize, len: usize) {
+    if !coherence_gen() {
+        return;
+    }
+    let mut cache = ask_cache();
+    if len == 0 {
+        if !cache.splits.is_empty() {
+            std::sync::Arc::make_mut(&mut cache.splits).clear();
+        }
+        if !cache.refused.is_empty() {
+            std::sync::Arc::make_mut(&mut cache.refused).clear();
+        }
+        cache.rev = cache.rev.wrapping_add(1);
+        return;
+    }
+    let first = at / PAGE;
+    let last = at.saturating_add(len).div_ceil(PAGE);
+    let split_lo = first.saturating_sub(AHEAD_GAP);
+    let split_hi = last.saturating_add(AHEAD_GAP);
+    let mut changed = false;
+    if cache.splits.range(split_lo..=split_hi).next().is_some() {
+        let doomed: Vec<usize> = cache.splits.range(split_lo..=split_hi).copied().collect();
+        let splits = std::sync::Arc::make_mut(&mut cache.splits);
+        for s in doomed {
+            splits.remove(&s);
+        }
+        changed = true;
+    }
+    if cache.refused.iter().any(|&(a, b)| a < last && b > first) {
+        let refused = std::sync::Arc::make_mut(&mut cache.refused);
+        refused.retain(|&(a, b)| !(a < last && b > first));
+        changed = true;
+    }
+    if changed {
+        cache.rev = cache.rev.wrapping_add(1);
+    }
 }
 
 /// The unit tracked and copied: 64 KiB, the console's page (the kernel's
@@ -99,6 +244,9 @@ impl Journal {
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
         let before = self.written.insert(page, now).unwrap_or(0);
         self.written_fast.insert(page, now);
+        if coherence_gen() {
+            bump_page_gen(page, now);
+        }
         if parts == WHOLE || !parts_on() {
             self.parts.remove(&page);
             return before;
@@ -516,15 +664,16 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     if kept() {
         return;
     }
+    let use_gen = coherence_gen();
     let epoch = mapping_epoch();
-    let (splits, refused) = {
+    let (snap_gen, splits, refused) = {
         let mut cache = ask_cache();
-        if cache.epoch != epoch {
-            cache.splits.clear();
-            cache.refused.clear();
+        if !use_gen && cache.epoch != epoch {
+            std::sync::Arc::make_mut(&mut cache.splits).clear();
+            std::sync::Arc::make_mut(&mut cache.refused).clear();
             cache.epoch = epoch;
         }
-        (cache.splits.clone(), cache.refused.clone())
+        (cache.rev, std::sync::Arc::clone(&cache.splits), std::sync::Arc::clone(&cache.refused))
     };
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
@@ -574,10 +723,11 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     for &(i, k, ..) in &runs {
         ask_run(&pieces[i..k], &mut asked, &mut written, &mut new_splits);
     }
-    if !new_splits.is_empty() && mapping_epoch() == epoch {
+    if !new_splits.is_empty() && (use_gen || mapping_epoch() == epoch) {
         let mut cache = ask_cache();
-        if cache.epoch == epoch && cache.splits.len() < 4096 {
-            cache.splits.extend(new_splits);
+        let valid = if use_gen { cache.rev == snap_gen } else { cache.epoch == epoch };
+        if valid && cache.splits.len() < 4096 {
+            std::sync::Arc::make_mut(&mut cache.splits).extend(new_splits);
         }
     }
     note_hot(&written);
@@ -895,15 +1045,16 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     // (Read, not taken: holding only its own pages ([`hold_pages`]), this
     // asking lets other threads ask meanwhile, and the journal goes on
     // answering them for what `ask_ahead` asked.)
+    let use_gen = coherence_gen();
     let epoch = mapping_epoch();
-    let refused = {
+    let (snap_gen, refused) = {
         let mut cache = ask_cache();
-        if cache.epoch != epoch {
-            cache.splits.clear();
-            cache.refused.clear();
+        if !use_gen && cache.epoch != epoch {
+            std::sync::Arc::make_mut(&mut cache.splits).clear();
+            std::sync::Arc::make_mut(&mut cache.refused).clear();
             cache.epoch = epoch;
         }
-        cache.refused.clone()
+        (cache.rev, std::sync::Arc::clone(&cache.refused))
     };
     let mut ahead = journal().ahead.clone();
     merge_ahead(&mut ahead);
@@ -951,10 +1102,11 @@ fn ask_rest(ranges: &[(usize, usize)]) {
             }
         }
     }
-    if !new_refused.is_empty() && mapping_epoch() == epoch {
+    if !new_refused.is_empty() && (use_gen || mapping_epoch() == epoch) {
         let mut cache = ask_cache();
-        if cache.epoch == epoch && cache.refused.len() < 8192 {
-            cache.refused.extend(new_refused);
+        let valid = if use_gen { cache.rev == snap_gen } else { cache.epoch == epoch };
+        if valid && cache.refused.len() < 8192 {
+            std::sync::Arc::make_mut(&mut cache.refused).extend(new_refused);
         }
     }
     if !extra.is_empty() {
@@ -1185,7 +1337,71 @@ pub(crate) fn read_journal() -> JournalRead {
     JournalRead(journal())
 }
 
-pub(crate) fn nothing_new_in(
+/// Snapshot of the submission's currently-held `ahead` page ranges, taken once
+/// per submission so lock-free `fast_clean` checks do not contend on `JOURNAL`.
+pub(crate) fn ahead_snapshot() -> Vec<(usize, usize)> {
+    if !kept() {
+        return Vec::new();
+    }
+    journal().ahead.clone()
+}
+
+/// Lock-free check that `[start, end)` is covered either by guarded `PUBLISHED`
+/// bits or by the submission's `ahead` snapshot while `ask_once` still stands.
+#[inline]
+pub(crate) fn range_covered(ahead: &[(usize, usize)], start: usize, end: usize) -> bool {
+    if published(start, end) {
+        #[cfg(feature = "diagnostics")]
+        crate::faultbook::note(crate::faultbook::What::Known, start / PAGE, end.div_ceil(PAGE), 1);
+        return true;
+    }
+    if !kept() || ahead.is_empty() {
+        return false;
+    }
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let pos = ahead.partition_point(|&(a, _)| a <= first);
+    pos > 0 && ahead[pos - 1].1 >= last
+}
+
+/// Lock-free check that no 64 KiB page overlapping `[start, end)` has a
+/// recorded write/invalidation generation strictly newer than `since`.
+#[inline]
+pub(crate) fn gen_unchanged(start: usize, end: usize, since: u64) -> bool {
+    if since == 0 || since <= GLOBAL_INVAL_GEN.load(std::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let span = last.saturating_sub(first);
+    if span <= 4 {
+        for page in first..last {
+            if PAGE_GEN.get(page) > since {
+                return false;
+            }
+        }
+        return true;
+    }
+    let r_first = first >> 6;
+    let r_last = (last - 1) >> 6;
+    for region in r_first..=r_last {
+        if REGION_GEN.get(region) > since {
+            if span > 256 {
+                return false;
+            }
+            let p_lo = (region << 6).max(first);
+            let p_hi = ((region + 1) << 6).min(last);
+            for page in p_lo..p_hi {
+                if PAGE_GEN.get(page) > since {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Like `nothing_new`, returning `Some(verified_at)` when clean so
+/// callers can advance lock-free `CleanStamp` entries under `copied`'s lock.
+pub(crate) fn nothing_new_in_at(
     j: &JournalRead,
     start: usize,
     end: usize,
@@ -1193,7 +1409,7 @@ pub(crate) fn nothing_new_in(
     copied: &[u64],
     ranged: u64,
     all_taken: bool,
-) -> bool {
+) -> Option<u64> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // The bits first, then the journal, as in `writes`.
     let known = published(start, end);
@@ -1203,26 +1419,34 @@ pub(crate) fn nothing_new_in(
     }
     let j = &*j.0;
     if !known && !j.ahead_contains(first, last) {
-        return false;
+        return None;
     }
-    let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
-        return false;
-    };
+    let taken = first.checked_sub(base).and_then(|from| copied.get(from..last - base))?;
     if !(all_taken || ranged != 0 || taken.iter().all(|&at| at != 0)) {
-        return false;
+        return None;
     }
+    let mut verified = ranged.max(1);
     if last.saturating_sub(first) <= 4 {
         for page in first..last {
-            if let Some(&write) = j.written_fast.get(&page)
-                && write > taken[page - first].max(ranged)
-            {
-                return false;
+            if let Some(&write) = j.written_fast.get(&page) {
+                if write > taken[page - first].max(ranged) {
+                    return None;
+                }
+                verified = verified.max(write);
             }
         }
-        true
     } else {
-        j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged))
+        for (&page, &write) in j.written.range(first..last) {
+            if write > taken[page - first].max(ranged) {
+                return None;
+            }
+            verified = verified.max(write);
+        }
     }
+    if !known && j.ahead_asked > verified {
+        verified = j.ahead_asked;
+    }
+    Some(verified)
 }
 
 impl Tracked {
@@ -1889,6 +2113,10 @@ fn placeholder(block: usize) -> bool {
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
     bump_mapping_epoch();
+    invalidate_ask_cache(at, len);
+    if len != 0 {
+        bump_range_gen(at, len);
+    }
     if len == 0 || !known_holes() {
         return;
     }
@@ -3140,6 +3368,7 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
             return;
         }
     }
+    bump_range_gen(at, len);
     {
         let mut g = guards();
         let guarded = g.protected.range(at / BLOCK..end.div_ceil(BLOCK)).count() as u64;
@@ -3178,6 +3407,12 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
         ranges.iter().flat_map(|&(at, n)| g.protected.range(at / BLOCK..(at + n).div_ceil(BLOCK)).collect::<Vec<_>>()).collect();
     #[cfg(feature = "diagnostics")]
     ALIASES[2].fetch_add(blocks.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    if coherence_gen() && !blocks.is_empty() {
+        let now = next_asking();
+        for &block in &blocks {
+            bump_page_gen(block, now);
+        }
+    }
     unguard(&mut g, &blocks);
 }
 
@@ -3188,9 +3423,17 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
 /// and not guarded again before the change is done ([`Remapping`]).
 pub fn title_memory_splitting(at: usize, len: usize) {
     bump_mapping_epoch();
+    invalidate_ask_cache(at, len);
+    bump_range_gen(at, len);
     let others: Vec<usize> = elsewhere(at, len).into_iter().flat_map(|(_, others)| others).collect();
     if others.is_empty() {
         return;
+    }
+    if coherence_gen() {
+        let now = next_asking();
+        for &other in &others {
+            bump_page_gen(other / BLOCK, now);
+        }
     }
     let mut g = guards();
     // (The view itself too: the part that stays is read-only until then. And
@@ -3424,6 +3667,8 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
     bump_mapping_epoch();
+    invalidate_ask_cache(at, len);
+    bump_range_gen(at, len);
     crate::texback::remapped(at, len);
     open(&mut title_memory_changed(at, len), at, at.saturating_add(len));
 }
@@ -3435,6 +3680,8 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
     bump_mapping_epoch();
+    invalidate_ask_cache(at, len);
+    bump_range_gen(at, len);
     crate::texback::remapped(at, len);
     let mut g = title_memory_changed(at, len);
     if CHANGING.get().0 && len != 0 {
@@ -3460,6 +3707,8 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
     bump_mapping_epoch();
+    invalidate_ask_cache(at, len);
+    bump_range_gen(at, len);
     crate::shadow::write_combined_freed(at, len);
     let mut g = guards();
     let first = at / BLOCK;
@@ -3651,6 +3900,8 @@ pub fn title_memory_made_real(at: usize, len: usize) {
     if len == 0 {
         return;
     }
+    invalidate_ask_cache(at, len);
+    bump_range_gen(at, len);
     let mut g = guards();
     open(&mut g, at, at.saturating_add(len));
 }
@@ -6035,5 +6286,24 @@ mod ask_holds {
         assert!(done.load(SeqCst));
         // And all of them are let go.
         drop(Askings::hold(vec![(AT, AT + 20)]));
+    }
+
+    #[test]
+    fn gen_table_tracks_pages_and_region_drilldown() {
+        // High unused VA page base (16 TiB, well inside the 128 TiB table).
+        let base_page: usize = 0x1000_0000;
+        let base_addr = base_page * super::PAGE;
+        // Before any bump, range is clean for any positive `since`.
+        assert!(super::gen_unchanged(base_addr, base_addr + 8 * super::PAGE, 10));
+        // Bump one page inside the 4 MiB region to generation 15.
+        super::bump_page_gen(base_page + 2, 15);
+        // Narrow range covering page+2 sees dirty for since=10, clean for since=15.
+        assert!(!super::gen_unchanged(base_addr + 2 * super::PAGE, base_addr + 3 * super::PAGE, 10));
+        assert!(super::gen_unchanged(base_addr + 2 * super::PAGE, base_addr + 3 * super::PAGE, 15));
+        // Sibling pages inside the SAME 4 MiB region (span > 4 pages) still prove clean via drill-down!
+        assert!(super::gen_unchanged(base_addr + 4 * super::PAGE, base_addr + 12 * super::PAGE, 10));
+        // Wide range including page+2 detects dirty for since=10, clean for since=15.
+        assert!(!super::gen_unchanged(base_addr, base_addr + 12 * super::PAGE, 10));
+        assert!(super::gen_unchanged(base_addr, base_addr + 12 * super::PAGE, 15));
     }
 }
