@@ -2226,33 +2226,183 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
     wait_for(this, address, comparison, reference, true);
 }
 
-/// The enhanced barriers `(group count, groups)`: buffer, texture and
-/// global barriers with layouts instead of states. Every host use of a
-/// title texture (clears, copies) moves its host copy to the state it needs
-/// first, so only their ordering matters: one barrier on every shader
-/// write (the title's buffer barriers order compute passes).
-extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
-    // Diagnostics: counted, and left out under `VICTORY_BARRIER_TEST=groups`.
-    #[cfg(all(windows, feature = "diagnostics"))]
-    if count > 0 {
+/// `VICTORY_SMART_BARRIERS=1` (opt-in): inspects enhanced `D3D12_BARRIER_GROUP`
+/// entries so texture-only state transitions (already emitted per-texture by
+/// `HostList::transition_copy`) and non-UAV buffer/global barriers skip the
+/// redundant global `UAV_BARRIER(NULL)` pipeline flush.
+#[cfg(windows)]
+pub(super) fn smart_barriers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_SMART_BARRIERS")
+            .ok()
+            .is_some_and(|v| v.trim() == "1")
+    })
+}
+
+/// Inspects `count` enhanced `D3D12_BARRIER_GROUP` entries from the title and
+/// returns `true` if a global `UAV_BARRIER(NULL)` must be emitted. Conservative:
+/// returns `true` on any null/unreadable pointer, large count, or unknown group
+/// type.
+#[cfg(windows)]
+pub(super) fn barrier_groups_needs_uav(count: u32, groups: *const u8) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_BARRIER_GROUP, D3D12_BARRIER_TYPE_BUFFER, D3D12_BARRIER_TYPE_GLOBAL,
+        D3D12_BARRIER_TYPE_TEXTURE, D3D12_BUFFER_BARRIER, D3D12_GLOBAL_BARRIER,
+        D3D12_TEXTURE_BARRIER,
+    };
+    const ACCESS_COMMON: u32 = 0;
+    const ACCESS_UAV: u32 = 0x80;
+    const ACCESS_COPY_DEST: u32 = 0x400;
+    static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3]; // total, emitted, skipped
+
+    if count == 0 {
+        return false;
+    }
+    if groups.is_null() || count > 64 {
+        return true;
+    }
+    let mut needs_uav = false;
+    let group_stride = size_of::<D3D12_BARRIER_GROUP>();
+    let mut gbuf = [0u8; size_of::<D3D12_BARRIER_GROUP>()];
+    for gi in 0..count as usize {
+        if !crate::host::read_into(groups.wrapping_add(gi * group_stride), &mut gbuf) {
+            return true;
+        }
+        // SAFETY: `D3D12_BARRIER_GROUP` is a POD C struct read from title memory.
+        let group: D3D12_BARRIER_GROUP = unsafe { std::ptr::read_unaligned(gbuf.as_ptr().cast()) };
+        if group.NumBarriers == 0 {
+            continue;
+        }
+        if group.NumBarriers > 256 {
+            return true;
+        }
+        let (stride, base_ptr): (usize, *const u8) = match group.Type {
+            D3D12_BARRIER_TYPE_GLOBAL => {
+                // SAFETY: `Type == GLOBAL`.
+                (size_of::<D3D12_GLOBAL_BARRIER>(), unsafe { group.Anonymous.pGlobalBarriers }.cast())
+            }
+            D3D12_BARRIER_TYPE_TEXTURE => {
+                // SAFETY: `Type == TEXTURE`.
+                (size_of::<D3D12_TEXTURE_BARRIER>(), unsafe { group.Anonymous.pTextureBarriers }.cast())
+            }
+            D3D12_BARRIER_TYPE_BUFFER => {
+                // SAFETY: `Type == BUFFER`.
+                (size_of::<D3D12_BUFFER_BARRIER>(), unsafe { group.Anonymous.pBufferBarriers }.cast())
+            }
+            _ => return true,
+        };
+        if base_ptr.is_null() {
+            return true;
+        }
+        for bi in 0..group.NumBarriers as usize {
+            // All three barrier structs begin with `[SyncBefore, SyncAfter, AccessBefore, AccessAfter]` (4 x u32).
+            let mut hdr_bytes = [0u8; 16];
+            if !crate::host::read_into(base_ptr.wrapping_add(bi * stride), &mut hdr_bytes) {
+                return true;
+            }
+            let sync_before = u32::from_ne_bytes(hdr_bytes[0..4].try_into().unwrap());
+            let sync_after = u32::from_ne_bytes(hdr_bytes[4..8].try_into().unwrap());
+            let access_before = u32::from_ne_bytes(hdr_bytes[8..12].try_into().unwrap());
+            let access_after = u32::from_ne_bytes(hdr_bytes[12..16].try_into().unwrap());
+            let entry_needs = match group.Type {
+                D3D12_BARRIER_TYPE_GLOBAL | D3D12_BARRIER_TYPE_BUFFER => {
+                    access_before == ACCESS_COMMON || (access_before & (ACCESS_UAV | ACCESS_COPY_DEST)) != 0
+                }
+                D3D12_BARRIER_TYPE_TEXTURE => {
+                    // State-changing texture transitions (RTV/DSV/UAV -> SRV, etc.) are
+                    // already emitted per-texture by `HostList::transition_copy`; only
+                    // UAV-to-UAV (or COMMON) hazards on a texture need a UAV barrier.
+                    let before_uav = access_before == ACCESS_COMMON || (access_before & ACCESS_UAV) != 0;
+                    let after_uav = access_after == ACCESS_COMMON || (access_after & ACCESS_UAV) != 0;
+                    before_uav && after_uav
+                }
+                _ => true,
+            };
+            #[cfg(feature = "diagnostics")]
+            {
+                static SAMPLES: std::sync::Mutex<std::collections::BTreeSet<(i32, u32, u32, u32, u32, bool)>> =
+                    std::sync::Mutex::new(std::collections::BTreeSet::new());
+                let key = (group.Type.0, sync_before, sync_after, access_before, access_after, entry_needs);
+                let mut seen = SAMPLES.lock().unwrap_or_else(|e| e.into_inner());
+                if seen.len() < 24 && seen.insert(key) {
+                    tracing::info!(
+                        kind = group.Type.0,
+                        sync_before = format_args!("{sync_before:#x}"),
+                        sync_after = format_args!("{sync_after:#x}"),
+                        access_before = format_args!("{access_before:#x}"),
+                        access_after = format_args!("{access_after:#x}"),
+                        entry_needs,
+                        "smart_barriers sample"
+                    );
+                }
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = (sync_before, sync_after);
+            if entry_needs {
+                needs_uav = true;
+                break;
+            }
+        }
+        if needs_uav {
+            break;
+        }
+    }
+    let total = COUNTS[0].fetch_add(1, Ordering::Relaxed) + 1;
+    if needs_uav {
+        COUNTS[1].fetch_add(1, Ordering::Relaxed);
+    } else {
+        COUNTS[2].fetch_add(1, Ordering::Relaxed);
+    }
+    if total.is_multiple_of(50_000) {
+        let emitted = COUNTS[1].load(Ordering::Relaxed);
+        let skipped = COUNTS[2].load(Ordering::Relaxed);
+        tracing::info!(total, emitted, skipped, "smart_barriers totals (VICTORY_SMART_BARRIERS=1)");
+    }
+    needs_uav
+}
+
+/// Replay path for [`barrier_groups`] from `VICTORY_THIN=1` with pre-evaluated
+/// `emit_uav`. Always calls `state.synced()` to keep target/depth/batch state
+/// accurate; skips the redundant global `UAV_BARRIER(NULL)` when `!emit_uav`.
+#[cfg(windows)]
+pub(super) fn barrier_groups_replayed(this: This, count: u32, emit_uav: bool) {
+    if count == 0 {
+        return;
+    }
+    #[cfg(feature = "diagnostics")]
+    if emit_uav {
         crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
         if crate::copystat::barrier_test() & 1 != 0 {
             return;
         }
     }
-    #[cfg(windows)]
-    if count > 0
-        && let Some(list) = host_list(this)
-    {
+    if let Some(list) = host_list(this) {
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
         with_state(this, |_, state| state.synced());
-        // SAFETY: the same layout; no resource named.
-        let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-        // SAFETY: an open list.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
+        if emit_uav {
+            // SAFETY: the same layout; no resource named.
+            let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+            // SAFETY: an open list.
+            unsafe { list.list.ResourceBarrier(&[barrier]) };
+        }
+    }
+}
+
+/// The enhanced barriers `(group count, groups)`: buffer, texture and
+/// global barriers with layouts instead of states. Every host use of a
+/// title texture (clears, copies) moves its host copy to the state it needs
+/// first, so only their ordering matters: one barrier on every shader
+/// write (the title's buffer barriers order compute passes).
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    #[cfg(windows)]
+    {
+        let emit_uav = !smart_barriers() || barrier_groups_needs_uav(count, groups);
+        barrier_groups_replayed(this, count, emit_uav);
     }
     #[cfg(not(windows))]
-    let _ = (this, count);
+    let _ = (this, count, groups);
 }
 
 /// The bottom-of-pipe value writes `(address, value, flush, flags)`, 32 and

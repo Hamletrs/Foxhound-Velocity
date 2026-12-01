@@ -6944,10 +6944,16 @@ impl Host {
             let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(batch.spans.len() + extra.len());
             ranges.extend(batch.spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
             ranges.extend(extra);
+            let guarded = if crate::watch::guard_first() {
+                let g = guarded_refreshes(runs);
+                (!g.is_empty()).then(|| crate::watch::guard_ahead_first(g))
+            } else {
+                None
+            };
             SPLIT[8].fetch_add(ahead.so_far(), Ordering::Relaxed);
             let first = crate::watch::ask_first(ranges);
             ahead.part(0);
-            first
+            (first, guarded)
         });
         // Whether flights were settled for the sweep meanwhile.
         let mut settled_for_sweep = false;
@@ -7090,27 +7096,44 @@ impl Host {
             }
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
+            let mut guard_done = false;
             match asked_first {
                 // Begun beside the first steps: waited for here. Made again,
                 // whole, if flights were waited for or settled since (what
                 // they landed is title memory written); else only what it
                 // does not hold is asked: the ranges of the list of steps
                 // done on the card, which was made after it.
-                Some(first) => {
+                Some((first, guarded_first)) => {
                     first.wait();
+                    if let Some(g) = guarded_first {
+                        g.wait();
+                    }
                     ASKED_FIRST[0].fetch_add(1, Ordering::Relaxed);
                     if waited_for_flights || settled_for_sweep {
                         ASKED_FIRST[1].fetch_add(1, Ordering::Relaxed);
                         crate::watch::ask_once(&batch.ranges);
-                    } else if !own_ranges.is_empty() && crate::watch::ask_more(&own_ranges) {
-                        ASKED_FIRST[2].fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        if !own_ranges.is_empty() && crate::watch::ask_more(&own_ranges) {
+                            ASKED_FIRST[2].fetch_add(1, Ordering::Relaxed);
+                        }
+                        if crate::watch::guard_first() {
+                            guard_done = true;
+                            if let Some(own) = &own {
+                                let extra = guarded_refreshes(&[own.list()]);
+                                if !extra.is_empty() {
+                                    crate::watch::guard_ahead(&extra);
+                                }
+                            }
+                        }
                     }
                 }
                 None => crate::watch::ask_once(&batch.ranges),
             }
             // The view memory its lists refresh, guarded in one go (`crate::watch::guard_ahead`):
             // the refreshes then find it published.
-            crate::watch::guard_ahead(&guarded_refreshes(runs));
+            if !guard_done {
+                crate::watch::guard_ahead(&guarded_refreshes(runs));
+            }
             split.part(0);
             stage.next("submit: title bytes under flights' writes");
             // Behind flights: the title wrote memory that a flight's shaders

@@ -949,6 +949,23 @@ pub(crate) fn first() -> bool {
     *ON.get_or_init(|| once() && std::env::var_os("VICTORY_ASK_FIRST").is_some_and(|v| v == "1"))
 }
 
+/// `VICTORY_GUARD_FIRST=1` (opt-in; with [`first`]): runs [`guard_ahead`] on
+/// a dedicated `victory-guard` helper thread in parallel with both
+/// `victory-ask` (`ask_once`) and `card_steps` planning on the submitting
+/// thread. Safe because `guarded_copy()` (`MEM_MAPPED`) and `asked_ahead()`
+/// (`MEM_PRIVATE` write-watch) are mutually exclusive under `VICTORY_LIGHT_REFRESH`.
+pub(crate) fn guard_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        first()
+            && guard_batch()
+            && light()
+            && std::env::var("VICTORY_GUARD_FIRST")
+                .ok()
+                .is_some_and(|v| v.trim() == "1")
+    })
+}
+
 /// A submission's one asking, begun by [`ask_first`]: whether it is made.
 pub(crate) struct AskedFirst(std::sync::Arc<(Mutex<bool>, Condvar)>);
 
@@ -961,6 +978,47 @@ impl AskedFirst {
             made = done.1.wait(made).unwrap_or_else(|e| e.into_inner());
         }
     }
+}
+
+/// [`guard_ahead`] of `guarded`, begun on its own dedicated P-core thread
+/// (`victory-guard`) in parallel with [`ask_first`] and `card_steps`.
+pub(crate) fn guard_ahead_first(guarded: Vec<(usize, usize)>) -> AskedFirst {
+    type Job = Box<dyn FnOnce() + Send>;
+    static THREAD: std::sync::OnceLock<Option<Mutex<std::sync::mpsc::Sender<Job>>>> = std::sync::OnceLock::new();
+    let done = std::sync::Arc::new((Mutex::new(false), Condvar::new()));
+    let told = done.clone();
+    let job: Job = Box::new(move || {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            guard_ahead_inner(&guarded, true);
+        }));
+        *told.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        told.1.notify_all();
+    });
+    let thread = THREAD.get_or_init(|| {
+        let (send, jobs) = std::sync::mpsc::channel::<Job>();
+        std::thread::Builder::new()
+            .name("victory-guard".into())
+            .spawn(move || {
+                crate::cores::keep_helper_on_fast_cores("victory-guard");
+                if std::env::var_os("VICTORY_HELPER_PRIORITY").is_none() {
+                    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+                    // SAFETY: this thread's own priority.
+                    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+                }
+                jobs.into_iter().for_each(|job| job())
+            })
+            .ok()
+            .map(|_| Mutex::new(send))
+    });
+    match thread {
+        Some(send) => {
+            if let Err(job) = send.lock().unwrap_or_else(|e| e.into_inner()).send(job) {
+                (job.0)();
+            }
+        }
+        None => job(),
+    }
+    AskedFirst(done)
 }
 
 /// [`ask_once`] of `ranges`, begun on the thread kept for it ([`first`]);
@@ -2862,6 +2920,10 @@ fn guard_batch() -> bool {
 /// Nothing is seen later than before: each range is guarded as [`guard`] guards it, with the range
 /// held ([`Askings`]) until its pages are noted and published, as [`writes`] holds it.
 pub(crate) fn guard_ahead(ranges: &[(usize, usize)]) {
+    guard_ahead_inner(ranges, false);
+}
+
+fn guard_ahead_inner(ranges: &[(usize, usize)], skip_ahead_check: bool) {
     static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !guard_batch() || !light() || *ASK.get_or_init(|| std::env::var_os("VICTORY_GUARD_ASK").is_some_and(|v| v == "1")) {
         return;
@@ -2871,7 +2933,7 @@ pub(crate) fn guard_ahead(ranges: &[(usize, usize)]) {
         .filter(|r| r.0 < r.1 && !published(r.0, r.1))
         .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
         .collect();
-    {
+    if !skip_ahead_check {
         // What the kernel answered stands in the journal.
         let j = journal();
         pieces.retain(|&(first, last)| !j.ahead_contains(first, last));
