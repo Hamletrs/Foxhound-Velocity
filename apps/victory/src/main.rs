@@ -241,7 +241,11 @@ fn main() -> Result<()> {
             }
             translate::run(paths, validate, pipelines, list, jobs)
         }
-        Command::Shaders { paths, jobs } => translate::precompile(paths, jobs),
+        Command::Shaders { paths, jobs } => {
+            #[cfg(windows)]
+            let _session = victory_loader::session::Session::acquire()?;
+            translate::precompile(paths, jobs)
+        }
         #[cfg(windows)]
         Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
         Command::Run {
@@ -252,6 +256,12 @@ fn main() -> Result<()> {
             console,
             title_args,
         } => {
+            #[cfg(windows)]
+            let _session = if execute {
+                Some(victory_loader::session::Session::acquire()?)
+            } else {
+                None
+            };
             victory_hle::runtime::set_title_args(title_args);
             load_mods();
             run::run(&exe, unimplemented, strict, execute, console)
