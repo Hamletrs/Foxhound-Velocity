@@ -30,6 +30,7 @@ diagnostics = [
     "victory-loader/diagnostics",
     "victory-shader/diagnostics",
 ]
+pgo-gen = ["victory-hle/pgo-gen"]
 
 [lints]
 workspace = true

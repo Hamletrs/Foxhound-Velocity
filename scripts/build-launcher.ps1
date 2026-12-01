@@ -3,7 +3,8 @@
 #   .\scripts\build-launcher.ps1
 #   .\scripts\build-launcher.ps1 -Package              also builds victory.exe (profile dist: fat LTO, CGU=1, target-cpu=native for this PC)
 #   .\scripts\build-launcher.ps1 -Package -Portable    portable x86-64-v3 dist build
-param([switch]$Package, [switch]$Portable)
+#   .\scripts\build-launcher.ps1 -Package -PgoProfile target\pgo-data\merged.profdata   PGO-guided dist build
+param([switch]$Package, [switch]$Portable, [string]$PgoProfile)
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
 $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
@@ -20,7 +21,13 @@ if ($Package) {
     # On this custom RTX 4060 Laptop / i7-13620H branch, target-cpu=native enables Raptor Lake scheduling plus
     # AVX2, FMA, BMI2, ADX, SHA, VAES, VPCLMULQDQ, GFNI and AVX-VNNI (and /arch:AVX2 for bundled mimalloc C code).
     $cpu = if ($Portable) { 'x86-64-v3' } else { 'native' }
-    $env:RUSTFLAGS = "--remap-path-prefix=$($env:USERPROFILE)=~ --remap-path-prefix=$repo=. -C target-cpu=$cpu"
+    $flags = "--remap-path-prefix=$($env:USERPROFILE)=~ --remap-path-prefix=$repo=. -C target-cpu=$cpu"
+    if ($PgoProfile) {
+        $pgoPath = (Resolve-Path -LiteralPath $PgoProfile).Path
+        $flags += " -C profile-use=$pgoPath"
+        Write-Host "Using PGO profile: $pgoPath"
+    }
+    $env:RUSTFLAGS = $flags
     $prevCflags = $env:CFLAGS
     if (-not $Portable) { $env:CFLAGS = '/arch:AVX2' }
     Push-Location $repo

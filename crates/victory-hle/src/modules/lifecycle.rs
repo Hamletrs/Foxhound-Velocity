@@ -569,6 +569,17 @@ fn end() {
     // Compiled host pipelines kept for the next run.
     #[cfg(windows)]
     victory_gpu::pipeline::save_pipeline_cache();
+    // During `-C profile-generate` builds, flush LLVM PGO counters explicitly
+    // before `TerminateProcess` (which skips CRT `atexit` handlers).
+    #[cfg(feature = "pgo-gen")]
+    {
+        unsafe extern "C" {
+            fn __llvm_profile_write_file() -> i32;
+        }
+        // SAFETY: linked by compiler-rt when built with `-C profile-generate`.
+        let rc = unsafe { __llvm_profile_write_file() };
+        tracing::info!(rc, "flushed LLVM PGO profile");
+    }
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }
