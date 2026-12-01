@@ -2144,7 +2144,13 @@ impl State {
         // A list without a view heap: one of the title's for the views the
         // host itself puts into heap slots.
         if self.heaps[0] == 0
-            && p.stages.iter().any(|s| !s.root_uavs.is_empty() || !s.root_srvs.is_empty())
+            && p.stages.iter().any(|s| {
+                !s.root_uavs.is_empty()
+                    || !s.root_srvs.is_empty()
+                    || s.translated().host.user_data.iter().any(|u| {
+                        u.root == RootType::Other(victory_shader::emit::USER_ROOT_SRV_SLOT)
+                    })
+            })
             && let Some(heap) = crate::descriptor::lent_heap()
         {
             once!("a dispatch without a view heap that needs one gets the title's");
@@ -2275,6 +2281,24 @@ impl State {
                 };
                 for u in &t.host.user_data {
                     if let RootType::Other(kind) = u.root {
+                        if kind == victory_shader::emit::USER_ROOT_SRV_SLOT {
+                            let address = match self.roots_ref(compute).get(usize::from(u.slot)) {
+                                Some(&Root::View(a)) => Some(a),
+                                _ => {
+                                    once!(u.slot, "a shader reads a bindless root SRV the title did not set");
+                                    None
+                                }
+                            };
+                            let biased = t.host.user_data.iter().any(|b| {
+                                b.slot == u.slot
+                                    && b.root == RootType::Other(victory_shader::emit::USER_VIEW_BIAS)
+                            });
+                            let Some((index, _)) = self.root_srv_slot(list, address, biased) else {
+                                return false;
+                            };
+                            values[u.index as usize] = index;
+                            continue;
+                        }
                         values[u.index as usize] =
                             self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
                         continue;
@@ -2505,6 +2529,21 @@ impl State {
                 };
                 for u in &t.host.user_data {
                     if let RootType::Other(kind) = u.root {
+                        if kind == victory_shader::emit::USER_ROOT_SRV_SLOT {
+                            let address = match self.roots_ref(false).get(usize::from(u.slot)) {
+                                Some(&Root::View(a)) => Some(a),
+                                _ => None,
+                            };
+                            let biased = t.host.user_data.iter().any(|b| {
+                                b.slot == u.slot
+                                    && b.root == RootType::Other(victory_shader::emit::USER_VIEW_BIAS)
+                            });
+                            let Some((index, _)) = self.root_srv_slot(list, address, biased) else {
+                                return false;
+                            };
+                            values[u.index as usize] = index;
+                            continue;
+                        }
                         values[u.index as usize] = self.host_word(false, kind, u.slot, u.dword, None);
                         continue;
                     }
@@ -2689,27 +2728,22 @@ impl State {
         true
     }
 
-    /// Binds a root SRV as a one-view table
-    /// ([`crate::pipeline::host::bounded_root_srvs`]): a raw view of the
-    /// title buffer's host copy from `address` to the copy's end, or a null
-    /// view (no address, no host copy, or an address not on 16 bytes). One
-    /// dynamic slot per address per list, given back with the list's
-    /// others. False if no slot could be had or no view heap is bound.
-    fn root_srv_table(
+    /// Allocates or reuses a bounded 1-view raw SRV slot in the bound view heap
+    /// for title buffer `address` (or a null view if none/unmapped/unaligned),
+    /// refreshes its shadow, and returns `(heap_slot_index, gpu_handle)`.
+    fn root_srv_slot(
         &mut self,
         list: &HostList,
         address: Option<u64>,
-        param: u32,
-        compute: bool,
         biased: bool,
-    ) -> bool {
+    ) -> Option<(u32, windows::Win32::Graphics::Direct3D12::D3D12_GPU_DESCRIPTOR_HANDLE)> {
         let heap = match self.heaps[0] {
             0 => None,
             h => Some(crate::descriptor::heap(h as This)),
         };
         let Some((heap, host)) = heap.and_then(|h| Some((h, h.host()?))) else {
             once!("a root SRV without a bound view heap: the draw is dropped");
-            return false;
+            return None;
         };
         // A view that begins early is another view than one that does not
         // (title addresses stay below bit 63).
@@ -2727,12 +2761,10 @@ impl State {
             index
         } else {
             let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
-            let Some(index) = host.dynamic(1).or_else(|| {
+            let index = host.dynamic(1).or_else(|| {
                 crate::host::settle_for_fence();
                 host.dynamic(1)
-            }) else {
-                return false;
-            };
+            })?;
             self.dynamic.push((key.0, host.id(), index, 1));
             match &shadow {
                 Some((a, s)) => {
@@ -2763,7 +2795,26 @@ impl State {
                 .insert(key, (index, shadow.map(|(_, s)| s)));
             index
         };
-        let handle = host.gpu_handle(index);
+        Some((index, host.gpu_handle(index)))
+    }
+
+    /// Binds a root SRV as a one-view table
+    /// ([`crate::pipeline::host::bounded_root_srvs`]): a raw view of the
+    /// title buffer's host copy from `address` to the copy's end, or a null
+    /// view (no address, no host copy, or an address not on 16 bytes). One
+    /// dynamic slot per address per list, given back with the list's
+    /// others. False if no slot could be had or no view heap is bound.
+    fn root_srv_table(
+        &mut self,
+        list: &HostList,
+        address: Option<u64>,
+        param: u32,
+        compute: bool,
+        biased: bool,
+    ) -> bool {
+        let Some((_, handle)) = self.root_srv_slot(list, address, biased) else {
+            return false;
+        };
         if self.bound_roots[usize::from(compute)].check_and_set(param, BoundRoot::Table(handle.ptr)) {
             // SAFETY: an open list; the slot is in the bound view heap.
             unsafe {
@@ -5957,7 +6008,9 @@ impl State {
                 && r.detail[merge::REBIND_HEAPS] == detail[merge::REBIND_HEAPS]
                 && r.detail[merge::REBIND_PIPELINE] == detail[merge::REBIND_PIPELINE]
                 && r.detail[merge::REBIND_VB_IB] == detail[merge::REBIND_VB_IB]
-                && (ds.includes_title_srvs || r.detail[merge::REBIND_VIEWS] == detail[merge::REBIND_VIEWS])
+                && (ds.includes_title_srvs
+                    || victory_shader::emit::bindless_root_srvs()
+                    || r.detail[merge::REBIND_VIEWS] == detail[merge::REBIND_VIEWS])
                 && let Some(b) = &self.batch
             {
                 b.scratch.as_raw() as usize == r.buffer

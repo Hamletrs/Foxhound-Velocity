@@ -298,6 +298,9 @@ struct Lower<'a> {
     params: HashMap<Value, (usize, u32)>,
     user_data: Option<V>,
     user_reads: BTreeMap<u32, UserData>,
+    /// Cached `ResourceDescriptorHeap[user_data]` handles for title root SRVs
+    /// when `VICTORY_BINDLESS_ROOT_SRVS=1`, keyed by root parameter `slot`.
+    bindless_root_srvs: Vec<(u8, V)>,
     samplers: Vec<[u32; 4]>,
     descriptors: HashMap<(Site, bool), &'a Source>,
     scalar: HashMap<Site, Address>,
@@ -2014,6 +2017,7 @@ impl<'a> Lower<'a> {
             params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
             user_data: None,
             user_reads: BTreeMap::new(),
+            bindless_root_srvs: Vec::new(),
             samplers: Vec::new(),
             descriptors: x
                 .res
@@ -8028,7 +8032,31 @@ impl<'a> Lower<'a> {
                         Ok(self.s.root_cbv_handle(rp.slot))
                     }
                     (RootType::Descriptor, Some(ResourceType::Srv), 11) => {
-                        Ok(self.s.root_srv_handle(rp.slot))
+                        if super::bindless_root_srvs() && self.s.user_data < 56 {
+                            if let Some(&(_, h)) =
+                                self.bindless_root_srvs.iter().find(|r| r.0 == rp.slot)
+                            {
+                                return Ok(h);
+                            }
+                            let idx = self.host_word(
+                                RootType::Other(super::shader::USER_ROOT_SRV_SLOT),
+                                rp.slot,
+                                0,
+                            );
+                            self.s.flags |= super::shader::flags::RAW_BUFFERS;
+                            let h = self.s.heap_handle_at(
+                                self.s.entry,
+                                idx,
+                                false,
+                                false,
+                                (11, 0),
+                                true,
+                            );
+                            self.bindless_root_srvs.push((rp.slot, h));
+                            Ok(h)
+                        } else {
+                            Ok(self.s.root_srv_handle(rp.slot))
+                        }
                     }
                     // A root UAV: a raw buffer whether the access reads
                     // (11) or writes (11 with the UAV bit). Indexed

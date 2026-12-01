@@ -124,9 +124,23 @@ pub use lower::{host_settings, set_host_max_wave, set_host_nvidia, set_host_rdna
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_ROOT_SRV_SLOT, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
+
+/// Whether `VICTORY_BINDLESS_ROOT_SRVS=1` is enabled: title root SRVs are
+/// loaded via `ResourceDescriptorHeap[user_data]` (`USER_ROOT_SRV_SLOT`)
+/// instead of 1-view `DESCRIPTOR_TABLE` root parameters, keeping PR #493
+/// bounds safety while letting multi-record `ExecuteIndirect` pack variable
+/// root SRVs as 32-bit constants.
+pub fn bindless_root_srvs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_BINDLESS_ROOT_SRVS")
+            .ok()
+            .is_some_and(|v| v.trim() == "1")
+    })
+}
 
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;

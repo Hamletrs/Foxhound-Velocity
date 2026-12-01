@@ -99,6 +99,13 @@ pub const USER_ROOT_ADDRESS: u32 = 0x104;
 /// the group's width. Asked for by the structure builder's programs
 /// ([`crate::spill::is_spilled`]).
 pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
+/// `RootType::Other` code of a user-data dword the host fills when
+/// `VICTORY_BINDLESS_ROOT_SRVS=1`: the shader-visible CBV/SRV/UAV heap slot
+/// index of the bounded 1-view raw SRV for title root parameter `slot`
+/// (replaces the 1-view `DESCRIPTOR_TABLE` root parameter so multi-record
+/// `ExecuteIndirect` can pack variable root SRVs as 32-bit constants while
+/// keeping PR #493 bounds safety).
+pub const USER_ROOT_SRV_SLOT: u32 = 0x107;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {

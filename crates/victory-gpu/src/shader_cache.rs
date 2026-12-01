@@ -103,6 +103,13 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"VICTORY_EARLY_DEPTH=1");
             bytes.push(0);
         }
+        if victory_shader::emit::bindless_root_srvs() {
+            tracing::info!(
+                "VICTORY_BINDLESS_ROOT_SRVS=1: title root SRVs read via ResourceDescriptorHeap[user_data]"
+            );
+            bytes.extend_from_slice(b"VICTORY_BINDLESS_ROOT_SRVS=1");
+            bytes.push(0);
+        }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
         bytes
