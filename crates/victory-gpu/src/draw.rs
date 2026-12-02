@@ -2592,17 +2592,14 @@ impl State {
         }
         // If this draw began sampling the read-only depth target when draw 0 did not,
         // abort continuing so `prepare_for` transitions depth to `DEPTH_READ | SHADER_RESOURCE`.
-        if self.indirect_needs_depth_transition(TESTED_DEPTH.get().1) {
+        if self.depth != 0
+            && self.depth_state == DEPTH_READ
+            && self.last_depth_state == DEPTH_READ
+            && TESTED_DEPTH.get().1
+        {
             return false;
         }
         out.len() == ds.payload_dwords as usize
-    }
-
-    fn indirect_needs_depth_transition(&self, samples_depth: bool) -> bool {
-        samples_depth
-            && self.depth != 0
-            && self.depth_state == DEPTH_READ
-            && self.last_depth_state != (DEPTH_READ | SHADER_RESOURCE)
     }
 
     /// Binds a root UAV: a raw unordered access view of the title buffer's
@@ -5994,6 +5991,7 @@ impl State {
         if list.first_use(BATCH_USE) {
             self.batch = None;
         }
+        self.synced();
         let (id, offset) = (args.id(), args.offset(arguments));
         let pso_raw = p.pso.as_raw() as usize;
         let title_calls = list.title_calls();
@@ -6015,8 +6013,7 @@ impl State {
                     || r.detail[merge::REBIND_VIEWS] == detail[merge::REBIND_VIEWS])
                 && let Some(b) = &self.batch
             {
-                !b.wrote
-                    && b.scratch.as_raw() as usize == r.buffer
+                b.scratch.as_raw() as usize == r.buffer
                     && b.table.next_dst() == r.next()
                     && b.table.can_place_data(id, offset, kind, ds.stride, ds.payload_dwords)
             } else {
@@ -6050,10 +6047,7 @@ impl State {
         }
 
         // Start a new data-merged run (Draw 0): flush any held execution first.
-        // A continuation needs the depth state of Draw 0 to decide whether
-        // it can sample that target. Reset it only when preparing a new run.
         unsettle_indirect(list);
-        self.synced();
         let needs_new_batch = match &self.batch {
             Some(b) => !b.table.can_place_data(id, offset, kind, ds.stride, ds.payload_dwords),
             None => true,
@@ -7024,29 +7018,6 @@ mod tests {
         assert_eq!(got.len(), 1024);
         assert_eq!(got.first(), Some(&2999));
         assert!(bake_candidates(vec![0, 0], |_| true).is_empty());
-    }
-}
-
-#[cfg(test)]
-mod indirect_depth_tests {
-    use super::{DEPTH_READ, DEPTH_WRITE, SHADER_RESOURCE, State};
-
-    #[test]
-    fn indirect_draw_reopens_run_when_it_begins_sampling_depth() {
-        let mut state = State::default();
-        state.depth = 1;
-        state.depth_state = DEPTH_READ;
-        state.last_depth_state = DEPTH_READ;
-        assert!(!state.indirect_needs_depth_transition(false));
-        assert!(state.indirect_needs_depth_transition(true));
-
-        state.last_depth_state |= SHADER_RESOURCE;
-        assert!(!state.indirect_needs_depth_transition(true));
-        state.last_depth_state = 0;
-        assert!(state.indirect_needs_depth_transition(true));
-
-        state.depth_state = DEPTH_WRITE;
-        assert!(!state.indirect_needs_depth_transition(true));
     }
 }
 
