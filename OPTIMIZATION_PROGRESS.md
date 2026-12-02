@@ -420,3 +420,16 @@ Para recuperar el acceso al juego se probó el binario estable con `-LowMemory`,
 La pasada de recuperación superó la carga y llegó a muestras de 4.771 a 9.814 dibujos por fotograma. Durante el tramo observado se anotaron 6,5 a 8,9 FPS en la mayoría de las muestras, con caídas puntuales. El log confirma que NVIDIA Reflex seguía activo. No se midió la latencia del mando. Se añadió `-Recovery` al lanzador PowerShell con los ajustes ensayados y se verificó la configuración efectiva en una ejecución que no inicia el juego. El modo de recuperación es optativo y la sesión de prueba sigue usando el ejecutable estable.
 
 La sesión terminó con cierre normal de la ventana. En un tramo de escena de 59,30 s se registraron 400 fotogramas (6,75 FPS nativos), 395 por encima de 100 ms y un máximo de 932,3 ms. El modo permitió arrancar aunque el rendimiento quedó por debajo de las pasadas jugables anteriores. El control adaptativo queda como diseño pendiente de probar. No se incluyó en las modificaciones de esta ronda.
+
+### 13.9 Coste del límite de envíos en el modo de recuperación
+
+El usuario reportó menos FPS y peor respuesta del mando con la recuperación de 24 listas. La sesión jugable anterior con el mismo binario `73997f4` usaba el límite normal de 256 listas, agrupación indirecta, preludios separados y retención normal de buffers. Las últimas 45 ventanas de esa pasada dieron una espera media de 2,78 ms por fotograma debida al límite de listas en vuelo. En la recuperación con 24 listas fueron 66,61 ms. El modo mantuvo NVIDIA Reflex en Boost. La espera de envío es una medición de una etapa del motor. La latencia del mando a la pantalla sigue sin medirse.
+
+Se repitió con el mismo ejecutable, perfil y caché, cambiando solo el límite a 64 (`target/texture-recovery-64-20261202-182256`). Ambas pasadas entraron en la escena y cerraron normalmente. Las ventanas abarcan el primer minuto a partir de la primera muestra de al menos 4.000 dibujos por fotograma. Los recorridos no están sincronizados.
+
+| Límite de listas | Fotogramas / segundos completos | FPS nativos | Fotogramas >100 ms | Peor intervalo | Espera media por límite |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 24 | 405 / 59,27 s | 6,83 | 400 | 932,3 ms | 64,3 ms |
+| 64 | 561 / 58,37 s | 9,61 | 340 | 487,8 ms | 35,0 ms |
+
+El usuario confirmó que el mando se sintió más responsivo con 64 listas, aunque todavía por debajo de las sesiones anteriores. El lanzador usa ahora 64 listas cuando se elige `-Recovery`. El límite de 24 permanece disponible con `-Recovery -More @{VICTORY_LATE_WAIT_LISTS='24'}` para un arranque con presión más severa. El arranque normal y el binario quedan igual. La comparación mide una sesión por variante. Harán falta más repeticiones para estimar la estabilidad y la respuesta del mando fuera de esta escena.

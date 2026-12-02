@@ -10,6 +10,7 @@
 #   .\scripts\play-foxhound.ps1 -Exe ... -PrepareOnly         translate shaders and compile pipelines, do not start
 #   .\scripts\play-foxhound.ps1 -Exe ... -NoPrepare           start at once (the run compiles what is missing: stutter)
 #   .\scripts\play-foxhound.ps1 -Exe ... -Recovery            reduce startup memory on a 32 GiB PC
+#   .\scripts\play-foxhound.ps1 -Exe ... -Recovery -More @{VICTORY_LATE_WAIT_LISTS='24'}   stricter recovery
 #
 # Before the title starts, the launcher translates the title's shaders (a few minutes, once per build of foxhound
 # and per set of switches) and compiles every pipeline earlier runs asked for (minutes after a new build or driver,
@@ -128,7 +129,7 @@ if ($LowMemory) {
 }
 if ($Recovery) {
     $settings.VICTORY_RELAXED_ALIAS = '0'
-    $settings.VICTORY_LATE_WAIT_LISTS = '24'
+    $settings.VICTORY_LATE_WAIT_LISTS = '64'
     $settings.VICTORY_KEEP_FREED = '0'
     $settings.VICTORY_SPLIT_PRELUDE = '0'
 }
