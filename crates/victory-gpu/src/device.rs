@@ -153,6 +153,9 @@ pub extern "system" fn create(
     if *iid == LEVEL_IIDS[8] {
         NEWER.store(true, std::sync::atomic::Ordering::Relaxed);
     }
+    if crate::switch::on("VICTORY_PREWARM_INDIRECT_CLAMPS") {
+        crate::indirect::prewarm_clamps();
+    }
     object::answer(object::DEVICE, iid, Some(device()), out)
 }
 

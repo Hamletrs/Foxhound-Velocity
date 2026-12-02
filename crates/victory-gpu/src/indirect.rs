@@ -589,6 +589,17 @@ fn batch_data_clamp() -> Option<&'static Clamp> {
         .as_ref()
 }
 
+/// Move the three internal clamp pipelines ahead of the title's streaming
+/// allocations. This builds the same pipeline objects the draw paths use.
+pub(crate) fn prewarm_clamps() {
+    let start = std::time::Instant::now();
+    let single = clamp().is_some();
+    let batched = (crate::draw::batches() > 0).then(|| batch_clamp().is_some());
+    let data_merge = (crate::draw::batches() > 0 && merge::data_merge())
+        .then(|| batch_data_clamp().is_some());
+    tracing::info!(single, ?batched, ?data_merge, ms = start.elapsed().as_millis(), "internal indirect clamps prepared");
+}
+
 /// Opens a batch in `list` ([`batch`]): a pass that clamps the records of
 /// the executions recorded after it, of `source` (a host copy's number and
 /// buffer) and of the `recent` ones after it. The table to add them to,
