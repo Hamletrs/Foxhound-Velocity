@@ -2252,9 +2252,6 @@ pub(super) fn barrier_groups_needs_uav(count: u32, groups: *const u8) -> bool {
         D3D12_BARRIER_TYPE_TEXTURE, D3D12_BUFFER_BARRIER, D3D12_GLOBAL_BARRIER,
         D3D12_TEXTURE_BARRIER,
     };
-    const ACCESS_COMMON: u32 = 0;
-    const ACCESS_UAV: u32 = 0x80;
-    const ACCESS_COPY_DEST: u32 = 0x400;
     static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3]; // total, emitted, skipped
 
     if count == 0 {
@@ -2306,20 +2303,11 @@ pub(super) fn barrier_groups_needs_uav(count: u32, groups: *const u8) -> bool {
             let sync_after = u32::from_ne_bytes(hdr_bytes[4..8].try_into().unwrap());
             let access_before = u32::from_ne_bytes(hdr_bytes[8..12].try_into().unwrap());
             let access_after = u32::from_ne_bytes(hdr_bytes[12..16].try_into().unwrap());
-            let entry_needs = match group.Type {
-                D3D12_BARRIER_TYPE_GLOBAL | D3D12_BARRIER_TYPE_BUFFER => {
-                    access_before == ACCESS_COMMON || (access_before & (ACCESS_UAV | ACCESS_COPY_DEST)) != 0
-                }
-                D3D12_BARRIER_TYPE_TEXTURE => {
-                    // State-changing texture transitions (RTV/DSV/UAV -> SRV, etc.) are
-                    // already emitted per-texture by `HostList::transition_copy`; only
-                    // UAV-to-UAV (or COMMON) hazards on a texture need a UAV barrier.
-                    let before_uav = access_before == ACCESS_COMMON || (access_before & ACCESS_UAV) != 0;
-                    let after_uav = access_after == ACCESS_COMMON || (access_after & ACCESS_UAV) != 0;
-                    before_uav && after_uav
-                }
-                _ => true,
-            };
+            let entry_needs = enhanced_access_needs_uav(
+                group.Type == D3D12_BARRIER_TYPE_TEXTURE,
+                access_before,
+                access_after,
+            );
             #[cfg(feature = "diagnostics")]
             {
                 static SAMPLES: std::sync::Mutex<std::collections::BTreeSet<(i32, u32, u32, u32, u32, bool)>> =
@@ -2361,6 +2349,20 @@ pub(super) fn barrier_groups_needs_uav(count: u32, groups: *const u8) -> bool {
         tracing::info!(total, emitted, skipped, "smart_barriers totals (VICTORY_SMART_BARRIERS=1)");
     }
     needs_uav
+}
+
+#[cfg(windows)]
+fn enhanced_access_needs_uav(texture: bool, before: u32, after: u32) -> bool {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_DEST,
+        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+    };
+    let common = D3D12_BARRIER_ACCESS_COMMON.0 as u32;
+    let uav = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32;
+    let copy_dest = D3D12_BARRIER_ACCESS_COPY_DEST.0 as u32;
+    // Host-side texture transitions only order the particular host copy
+    // they touch. Keep the guest's ordering when either access uses a UAV.
+    before == common || (before | after) & uav != 0 || (!texture && before & copy_dest != 0)
 }
 
 /// Replay path for [`barrier_groups`] from `VICTORY_THIN=1` with pre-evaluated
@@ -2625,6 +2627,27 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[cfg(windows)]
+    #[test]
+    fn enhanced_barriers_keep_uav_dependencies_and_skip_plain_reads() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COPY_DEST,
+            D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        };
+        let common = D3D12_BARRIER_ACCESS_COMMON.0 as u32;
+        let copy = D3D12_BARRIER_ACCESS_COPY_DEST.0 as u32;
+        let srv = D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 as u32;
+        let uav = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32;
+        for texture in [false, true] {
+            assert!(enhanced_access_needs_uav(texture, uav, srv));
+            assert!(enhanced_access_needs_uav(texture, srv, uav));
+            assert!(enhanced_access_needs_uav(texture, uav, uav));
+            assert!(enhanced_access_needs_uav(texture, common, srv));
+            assert!(!enhanced_access_needs_uav(texture, srv, srv));
+        }
+        assert!(enhanced_access_needs_uav(false, copy, srv));
+    }
 
     #[test]
     fn every_inline_command_falls_back_to_the_table() {

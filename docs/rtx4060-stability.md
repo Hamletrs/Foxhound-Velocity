@@ -55,3 +55,9 @@ El script admite `-LowMemory`. En Series S con DLSS Balanced, el perfil usa un o
 ```
 
 En la primera sesión con estos ajustes, FoxHound pasó del menú a la escena 3D y presentó 1.214 fotogramas nativos en 88,53 segundos de ventanas completas (**13,71 FPS**). En el arranque inmediatamente anterior, todavía con ventanas y pools mayores, una asignación de 4 MiB falló antes de perder el dispositivo. La sesión de recuperación alcanzó tan solo **355 MiB** de margen comprometido en una muestra. Es una configuración seleccionable con una primera carga comprobada, pendiente de validar en sesiones largas. La configuración de paginación de Windows se conservó.
+
+## Orden de accesos UAV y revisión visual
+
+El análisis de barreras introducido en `cbb3c7b` usaba el valor de lectura de shaders (`0x80`) como valor de acceso UAV (`0x10`). Esto permitía omitir barreras necesarias al encadenar escrituras y lecturas. FoxHound usa las constantes de Direct3D 12 y conserva la barrera cuando un acceso anterior o posterior es UAV. La prueba automatizada cubre escritura a lectura, lectura a escritura y escritura a escritura, además de omitir la barrera entre dos lecturas.
+
+La corrección conserva el resto de las optimizaciones del perfil. Los avisos de shaders sin traducción para Wave32 y de texturas pendientes por presupuesto son causas independientes de posibles defectos. La comparación visual debe repetir la misma ubicación con el perfil de recuperación y comprobar rostros, edificios y sombras. [Constantes de acceso de Direct3D 12](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ne-d3d12-d3d12_barrier_access)
