@@ -616,7 +616,6 @@ pub(crate) fn open_batch(
     let plain_c = if data_c.is_none() { Some(batch_clamp()?) } else { None };
     let budget = list.budget()?;
     let (jobs, at) = list.scratch(batch::TABLE)?;
-    let (dst, base, capacity, before) = list.batch_place()?;
     let gpu = |b: &ID3D12Resource| {
         // SAFETY: a live buffer.
         Some(unsafe { b.GetGPUVirtualAddress() }).filter(|at| at.is_multiple_of(4))
@@ -634,11 +633,21 @@ pub(crate) fn open_batch(
             (ids[i + 1], sources[i + 1]) = (*id, at);
         }
     }
+    let data = data_c.and_then(|c| {
+        let (gpu, at) = list.scratch(batch::DATA_PAYLOAD_BYTES)?;
+        Some((c, gpu, at))
+    });
+    let c = match data {
+        Some((c, _, _)) => c,
+        None => plain_c.or_else(batch_clamp)?,
+    };
+    // Closing the list transitions every reserved batch buffer back to COMMON.
+    // Reserve the destination only when the clamp can be recorded: allocating
+    // payload scratch or compiling the fallback can fail under pressure.
+    let (dst, base, capacity, before) = list.batch_place()?;
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
-    if let Some(c) = data_c
-        && let Some((payload_gpu, payload_at)) = list.scratch(batch::DATA_PAYLOAD_BYTES)
-    {
+    if let Some((_, payload_gpu, payload_at)) = data {
         batch::record_data(c, &list.list, (&dst, before), budget, sources, jobs, payload_gpu);
         // SAFETY: upload memory slices live until the list is reset.
         return Some((
@@ -655,7 +664,6 @@ pub(crate) fn open_batch(
             dst,
         ));
     }
-    let c = plain_c.or_else(batch_clamp)?;
     batch::record(c, &list.list, (&dst, before), budget, sources, jobs);
     // SAFETY: the list's own upload memory of that many bytes, 256-byte
     // aligned, until it is reset.
