@@ -691,6 +691,10 @@ fn wake_decoder() {
             std::thread::Builder::new()
                 .name("victory XMA decoder".into())
                 .spawn(|| {
+                    let timing = std::env::var_os("VICTORY_XMA_TIMING").is_some_and(|v| v == "1");
+                    if timing {
+                        time_decoder();
+                    }
                     loop {
                         xma().pump();
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
@@ -700,6 +704,38 @@ fn wake_decoder() {
                 .map_or_else(|_| std::thread::current(), |h| h.thread().clone())
         })
         .unpark();
+}
+
+/// Decoder work and park delays. These are XMA measurements, separate from
+/// any underruns at the Windows audio endpoint.
+fn time_decoder() -> ! {
+    use std::time::Duration;
+    let mut report = Instant::now();
+    let (mut max_lock_ms, mut max_pass_ms, mut max_park_ms) = (0, 0, 0);
+    let (mut slow_passes, mut late_parks) = (0, 0);
+    loop {
+        let start = Instant::now();
+        let state = xma();
+        max_lock_ms = max_lock_ms.max(start.elapsed().as_millis());
+        state.pump();
+        drop(state);
+        let pass = start.elapsed().as_millis();
+        max_pass_ms = max_pass_ms.max(pass);
+        slow_passes += u32::from(pass >= 8);
+
+        let parked = Instant::now();
+        std::thread::park_timeout(Duration::from_millis(2));
+        let park = parked.elapsed().as_millis();
+        max_park_ms = max_park_ms.max(park);
+        late_parks += u32::from(park >= 8);
+
+        if report.elapsed() >= Duration::from_secs(1) {
+            tracing::info!(max_lock_ms, max_pass_ms, max_park_ms, slow_passes, late_parks, "XMA decoder timing");
+            report = Instant::now();
+            (max_lock_ms, max_pass_ms, max_park_ms) = (0, 0, 0);
+            (slow_passes, late_parks) = (0, 0);
+        }
+    }
 }
 
 /// Runs an XMA command; false for one this does not know.

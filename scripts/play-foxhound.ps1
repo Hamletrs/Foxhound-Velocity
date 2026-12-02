@@ -36,6 +36,7 @@ param(
     [switch]$LowMemory,
     # Archive the run's settings and log together. Diag also captures a short timeline.
     [ValidatePattern('^[a-zA-Z0-9_-]{1,48}$')][string]$BenchmarkName,
+    [string]$BenchmarkBinary,
     [ValidateRange(0, 86400)][int]$TraceAfterSeconds = 90,
     [string]$CacheDir,
     [hashtable]$More = @{}
@@ -134,6 +135,12 @@ $console = if ($SeriesS) { 'series-s' } else { 'series-x' }
 
 $victory = Join-Path $repo "target\$Build\victory.exe"
 if ($Build -eq 'dist') { $victory = Join-Path $repo 'target\foxhound-windows-x64\victory.exe' }
+if ($BenchmarkBinary) {
+    if (-not $BenchmarkName) { throw 'BenchmarkBinary requires a BenchmarkName to record the executable hash.' }
+    $binary = Get-Item -LiteralPath $BenchmarkBinary -ErrorAction Stop
+    if ($binary.PSIsContainer -or $binary.Extension -ne '.exe') { throw 'BenchmarkBinary must name an executable file.' }
+    $victory = $binary.FullName
+}
 if (-not (Test-Path $victory)) { Write-Host "No $victory. Build it first (README)."; return }
 if (-not (Test-Path -LiteralPath $Exe)) { Write-Host "No $Exe."; return }
 # A folder in place of the executable: the one .exe in it (of several, the one whose name begins with 'game').

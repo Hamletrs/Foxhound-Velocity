@@ -11656,7 +11656,7 @@ fn chain_flags(tearing: bool) -> DXGI_SWAP_CHAIN_FLAG {
 /// every few seconds.
 /// Logs how even the frames since the last line were: the median, the 95th
 /// and 99th percentile and the longest interval between presents, and how
-/// many took over 50 and over 100 ms (a frame rate of 30 with every frame
+/// many exceeded the stall thresholds (a frame rate of 30 with every frame
 /// at 33 ms plays smoothly; one with frames of 20 and 80 ms stutters).
 /// Port of VIctory-NVIDIA 9fed897 (author shawn).
 fn frame_times_line(intervals: &mut Vec<f32>) {
@@ -11665,17 +11665,19 @@ fn frame_times_line(intervals: &mut Vec<f32>) {
     }
     intervals.sort_unstable_by(f32::total_cmp);
     let at = |q: f32| intervals[((intervals.len() - 1) as f32 * q).round() as usize];
-    let over = |ms: f32| intervals.iter().filter(|&&t| t > ms).count();
+    let over = |ms: f32| intervals.len() - intervals.partition_point(|&t| t <= ms);
     tracing::info!(
         target: "victory_gpu::frame_times",
-        "frame times: {} frames, median {:.1} ms, p95 {:.1}, p99 {:.1}, longest {:.1}; {} over 50 ms, {} over 100 ms",
+        "frame times: {} frames, median {:.1} ms, p95 {:.1}, p99 {:.1}, longest {:.1}; {} over 50 ms, {} over 100 ms, {} over 200 ms, {} over 400 ms",
         intervals.len(),
         at(0.5),
         at(0.95),
         at(0.99),
         intervals[intervals.len() - 1],
         over(50.0),
-        over(100.0)
+        over(100.0),
+        over(200.0),
+        over(400.0)
     );
     intervals.clear();
 }
