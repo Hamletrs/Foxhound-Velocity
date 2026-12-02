@@ -45,3 +45,13 @@ Tras la autorización se retiraron los seis directorios regenerables enumerados 
 | D: | 4.327.014.417 | 49.699.377.152 | 53.733.830.656 | 4.034.453.504 bytes |
 
 La huella del binario instalado coincidió con la del paquete de estabilidad. Se verificó la presencia de los perfiles PGO, el ejecutable de referencia y el volcado reciente. Después de la limpieza, `warm --used` abrió `D:\FoxhoundCache`, reconoció las 83.845 claves de la huella `b777b801da12f91f` y reportó cero pendientes.
+
+## Perfil de recuperación del 2 de diciembre
+
+El script admite `-LowMemory`. En Series S con DLSS Balanced, el perfil usa un objetivo de 30 FPS, dos compiladores de pipelines, ventanas con longitud conocida de 1 MiB, un pool de 32 snapshots y un presupuesto de 64 MiB para buffers de tamaño exacto. Desactiva la preasignación de buffers y el agrupamiento indirecto experimental. `-Fps` y `-More` permiten ajustar el perfil para otras pruebas.
+
+```powershell
+.\scripts\play-foxhound.ps1 -Exe $juego -SeriesS -Dlss balanced -LowMemory -NoPrepare
+```
+
+En la primera sesión con estos ajustes, FoxHound pasó del menú a la escena 3D y presentó 1.214 fotogramas nativos en 88,53 segundos de ventanas completas (**13,71 FPS**). En el arranque inmediatamente anterior, todavía con ventanas y pools mayores, una asignación de 4 MiB falló antes de perder el dispositivo. La sesión de recuperación alcanzó tan solo **355 MiB** de margen comprometido en una muestra. Es una configuración seleccionable con una primera carga comprobada, pendiente de validar en sesiones largas. La configuración de paginación de Windows se conservó.

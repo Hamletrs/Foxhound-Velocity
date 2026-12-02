@@ -32,6 +32,8 @@ param(
     [ValidateRange(1, 1000)][int]$Fps = 0,
     [switch]$PrepareOnly,
     [switch]$NoPrepare,
+    # Reduce temporary memory during scene loading on Windows.
+    [switch]$LowMemory,
     # Archive the run's settings and log together. Diag also captures a short timeline.
     [ValidatePattern('^[a-zA-Z0-9_-]{1,48}$')][string]$BenchmarkName,
     [ValidateRange(0, 86400)][int]$TraceAfterSeconds = 90,
@@ -110,7 +112,23 @@ if ($CacheDir) { $env:VICTORY_CACHE_DIR = $CacheDir }
 elseif (-not $env:VICTORY_CACHE_DIR -and (Test-Path -LiteralPath 'D:\FoxhoundCache' -PathType Container)) {
     $env:VICTORY_CACHE_DIR = 'D:\FoxhoundCache'
 }
-if ($Fps -gt 0) { $settings.VICTORY_FRAME_INTERVAL_US = [string][int][math]::Round(1000000 / $Fps) }
+if ($LowMemory) {
+    $settings.VICTORY_FRAME_INTERVAL_MS = '33.333'
+    $settings.VICTORY_PIPELINE_WORKERS = '2'
+    $settings.VICTORY_INDIRECT_DATA_MERGE = '0'
+    $settings.VICTORY_BUFFERS_AHEAD = '0'
+    $settings.VICTORY_WINDOW_KB = '1024'
+    $settings.VICTORY_SNAPSHOT_POOL = '32'
+    $settings.VICTORY_EXACT_POOL_MB = '64'
+}
+if ($Fps -gt 0) {
+    $interval = 1000000 / $Fps
+    if ($LowMemory) {
+        $settings.VICTORY_FRAME_INTERVAL_MS = ($interval / 1000).ToString('0.000', [Globalization.CultureInfo]::InvariantCulture)
+    } else {
+        $settings.VICTORY_FRAME_INTERVAL_US = [string][int][math]::Round($interval)
+    }
+}
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 $console = if ($SeriesS) { 'series-s' } else { 'series-x' }
 
