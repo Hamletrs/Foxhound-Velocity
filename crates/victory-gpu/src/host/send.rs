@@ -145,23 +145,50 @@ fn writeback() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_WB").is_some_and(|v| v == "1"))
 }
 
-fn memory(host: &Host, size: u64) -> Option<Memory> {
-    {
+fn compact() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COMPACT_SEND").is_some_and(|v| v == "1"))
+}
+
+fn compact_now() -> bool {
+    compact() && (crate::residency::pressured() || crate::residency::critical_commit())
+}
+
+fn allocation_size(requested: u64, compact: bool) -> u64 {
+    let size = requested.max(8 << 20);
+    if compact { size.next_multiple_of(64 << 10) } else { size.next_power_of_two() }
+}
+
+fn memory(host: &Host, requested: u64) -> Option<Memory> {
+    let compact = compact_now();
+    let idle = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        let fit = spare.iter().enumerate().filter(|(_, m)| m.size >= size).min_by_key(|(_, m)| m.size).map(|(i, _)| i);
+        let fit = spare.iter().enumerate().filter(|(_, m)| m.size >= requested).min_by_key(|(_, m)| m.size).map(|(i, _)| i);
         if let Some(i) = fit {
             return Some(spare.swap_remove(i));
         }
-    }
-    // By doubles, so that the next of about this size finds it: what
-    // submissions send differs from frame to frame.
-    let size = size.max(8 << 20).next_power_of_two();
-    let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
-    let (buffer, data) = match mapped {
-        Some(made) => made,
-        None if writeback() => host.writeback_upload_buffer(size).or_else(|| host.upload_buffer(size))?,
-        None => host.upload_buffer(size)?,
+        // These buffers belong to completed submissions. With no suitable
+        // buffer to reuse, release the idle ones before growing the pool.
+        if compact { std::mem::take(&mut *spare) } else { Vec::new() }
     };
+    drop(idle);
+    // By doubles, so that the next of about this size finds it: what
+    // submissions send differs from frame to frame. Under pressure avoid
+    // committing extra space solely for possible reuse by a later submission.
+    let size = allocation_size(requested, compact);
+    let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
+    let allocated = match mapped {
+        Some(made) => Some(made),
+        None if writeback() => host.writeback_upload_buffer(size).or_else(|| host.upload_buffer(size)),
+        None => host.upload_buffer(size),
+    };
+    let Some((buffer, data)) = allocated else {
+        tracing::warn!(requested, size, compact, "no private upload buffer for submission");
+        return None;
+    };
+    if compact && size >= 256 << 20 {
+        tracing::info!(requested, size, "compact private upload buffer for submission");
+    }
     name(&buffer, || "bytes a submission sends up".into());
     // SAFETY: a live upload/card buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -175,12 +202,23 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
 
 /// The submission has run.
 pub(super) fn give_back(memory: Memory) {
+    let limit = if compact_now() { kept().min(64 << 20) } else { kept() };
     let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
     spare.push(memory);
     spare.sort_by_key(|m| std::cmp::Reverse(m.size));
-    while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
+    while spare.iter().map(|m| m.size).sum::<u64>() > limit {
         spare.remove(0);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn upload_growth_avoids_power_of_two_slack_under_pressure() {
+    let mib = 1 << 20;
+    let request = 600 * mib + 12;
+    assert_eq!(allocation_size(request, false), 1024 * mib);
+    assert_eq!(allocation_size(request, true), 600 * mib + (64 << 10));
+    assert_eq!(allocation_size(1, true), 8 * mib);
 }
 
 /// Since the last frame-rate line: bytes copied, runs copied, words stored,
