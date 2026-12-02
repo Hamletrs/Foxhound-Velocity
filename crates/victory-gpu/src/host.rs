@@ -2341,6 +2341,24 @@ fn scratch_pool() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SCRATCH_POOL").is_none_or(|v| v != "0"))
 }
 
+fn compact_scratch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COMPACT_SCRATCH").is_some_and(|v| v == "1"))
+}
+
+/// Growth classes for upload allocations that fit in a scratch chunk.
+/// Smaller chunks reduce unused committed space while leaving each live
+/// allocation at its original size and with its original lifetime.
+fn scratch_chunk_size(len: u64, first: bool, pooled: bool, pressured: bool) -> u64 {
+    if pooled && pressured {
+        return len.max(SCRATCH_FIRST).next_power_of_two();
+    }
+    if pooled && first && len <= SCRATCH_FIRST {
+        return SCRATCH_FIRST;
+    }
+    SCRATCH_CHUNK
+}
+
 /// Things of some sizes that nothing holds now, kept for whoever next asks
 /// for one of the same size.
 struct Spare<T> {
@@ -9093,11 +9111,12 @@ impl HostList {
             (s.current, s.used) = (s.current + 1, 0);
         }
         if s.current == s.chunks.len() {
-            let size = if scratch_pool() && s.chunks.is_empty() && len <= SCRATCH_FIRST {
-                SCRATCH_FIRST
-            } else {
-                SCRATCH_CHUNK
-            };
+            let size = scratch_chunk_size(
+                len,
+                s.chunks.is_empty(),
+                scratch_pool(),
+                compact_scratch() && crate::residency::pressured(),
+            );
             let chunk = take_chunk(host, size)?;
             s.chunks.push((chunk, size));
             s.used = 0;
@@ -13268,6 +13287,18 @@ mod spare {
 mod list_upload_tests {
     use super::{LIST_UPLOAD_POOL, LIST_UPLOAD_POOL_LIMIT, give_list_uploads, take_list_upload};
     use windows::core::Interface;
+
+    #[test]
+    fn pressured_scratch_growth_keeps_a_class_that_fits_the_request() {
+        use super::{SCRATCH_CHUNK, SCRATCH_FIRST, scratch_chunk_size};
+
+        assert_eq!(scratch_chunk_size(4096, true, true, false), SCRATCH_FIRST);
+        assert_eq!(scratch_chunk_size(4096, false, true, false), SCRATCH_CHUNK);
+        assert_eq!(scratch_chunk_size(4096, false, true, true), SCRATCH_FIRST);
+        assert_eq!(scratch_chunk_size(SCRATCH_FIRST + 256, false, true, true), 2 * SCRATCH_FIRST);
+        assert_eq!(scratch_chunk_size(SCRATCH_CHUNK, false, true, true), SCRATCH_CHUNK);
+        assert_eq!(scratch_chunk_size(4096, true, false, true), SCRATCH_CHUNK);
+    }
 
     #[test]
     fn list_upload_pool_recycles_sole_refs_and_respects_budget() {
