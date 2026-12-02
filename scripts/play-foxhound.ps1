@@ -9,6 +9,7 @@
 #   .\scripts\play-foxhound.ps1 -Exe ... -More @{VICTORY_AMBIENT_SPECULAR='0'}   add or override switches
 #   .\scripts\play-foxhound.ps1 -Exe ... -PrepareOnly         translate shaders and compile pipelines, do not start
 #   .\scripts\play-foxhound.ps1 -Exe ... -NoPrepare           start at once (the run compiles what is missing: stutter)
+#   .\scripts\play-foxhound.ps1 -Exe ... -Profile 'RTX 4060 Laptop Optimized'
 #   .\scripts\play-foxhound.ps1 -Exe ... -Recovery            reduce startup memory on a 32 GiB PC
 #   .\scripts\play-foxhound.ps1 -Exe ... -Recovery -More @{VICTORY_LATE_WAIT_LISTS='24'}   stricter recovery
 #
@@ -22,6 +23,7 @@
 param(
     [Parameter(Mandatory)][string]$Exe,
     [ValidateSet('diag', 'release', 'dist')][string]$Build = 'dist',
+    [ValidateSet('RTX 4060 Laptop Optimized')][string]$Profile,
     [switch]$SeriesS,
     # 1440: output and scene 2560x1440 (Series X, the image is patched); 1080to1440: scene 1920x1080 upscaled by
     # the title; 4k: the stock Series X output (3840x2160).
@@ -96,6 +98,7 @@ $settings = @{
     # Pipelines the title makes are written down, so `victory warm` can make them ahead
     VICTORY_PIPELINE_BOOK = '1'
 }
+if ($Profile) { $SeriesS = $true }
 if (-not $SeriesS) {
     if ($Res -eq '1440') { $settings.VICTORY_NATIVE_1440P = '1' }
     elseif ($Res -eq '1080to1440') { $settings.VICTORY_RENDER_1080P = '1' }
@@ -117,7 +120,7 @@ if ($CacheDir) { $env:VICTORY_CACHE_DIR = $CacheDir }
 elseif (-not $env:VICTORY_CACHE_DIR -and (Test-Path -LiteralPath 'D:\FoxhoundCache' -PathType Container)) {
     $env:VICTORY_CACHE_DIR = 'D:\FoxhoundCache'
 }
-if ($Recovery) { $LowMemory = $true }
+if ($Recovery -or $Profile) { $LowMemory = $true }
 if ($LowMemory) {
     $settings.VICTORY_FRAME_INTERVAL_MS = '33.333'
     $settings.VICTORY_PIPELINE_WORKERS = '2'
@@ -126,6 +129,10 @@ if ($LowMemory) {
     $settings.VICTORY_WINDOW_KB = '1024'
     $settings.VICTORY_SNAPSHOT_POOL = '32'
     $settings.VICTORY_EXACT_POOL_MB = '64'
+}
+if ($Profile) {
+    $settings.VICTORY_RELAXED_ALIAS = '0'
+    if (-not $Recovery) { $settings.VICTORY_INDIRECT_DATA_MERGE = '1' }
 }
 if ($Recovery) {
     $settings.VICTORY_RELAXED_ALIAS = '0'
