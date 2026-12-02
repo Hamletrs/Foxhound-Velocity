@@ -2009,17 +2009,17 @@ impl State {
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> Option<&'static HostPipeline> {
-        self.prepare_for_inner(list, indexed, mesh, None)
+        self.prepare_for_inner::<0>(list, indexed, mesh, None)
     }
 
     /// Shared preparation for normal draws (`data_out: None`) and the opening
     /// draw of a `VICTORY_INDIRECT_DATA_MERGE=1` run (`data_out: Some(...)`).
-    fn prepare_for_inner(
+    fn prepare_for_inner<const N: usize>(
         &mut self,
         list: &HostList,
         indexed: bool,
         mesh: bool,
-        data_out: Option<(&DataSig, &mut Vec<u32>)>,
+        data_out: Option<(&DataSig, &mut Few<u32, N>)>,
     ) -> Option<&'static HostPipeline> {
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
@@ -2118,15 +2118,15 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
-        self.bind_inner(list, p, compute, None)
+        self.bind_inner::<0>(list, p, compute, None)
     }
 
-    fn bind_inner(
+    fn bind_inner<const N: usize>(
         &mut self,
         list: &HostList,
         p: &HostPipeline,
         compute: bool,
-        mut data_out: Option<(&DataSig, &mut Vec<u32>)>,
+        mut data_out: Option<(&DataSig, &mut Few<u32, N>)>,
     ) -> bool {
         if !compute {
             let flushes = list.data_merge_flushes();
@@ -2499,12 +2499,13 @@ impl State {
     /// descriptor tables, resolves variable root CBVs/SRVs and `user_data` into
     /// `out` (in ascending `RootParameterIndex` order) without emitting any D3D12
     /// root/PSO/IA/OM commands.
-    fn fill_data_payload(
+    fn fill_data_payload<const N: usize>(
         &mut self,
         list: &HostList,
         p: &HostPipeline,
         ds: &DataSig,
-        out: &mut Vec<u32>,
+        out: &mut Few<u32, N>,
+        preserve_depth: bool,
     ) -> bool {
         let tested = if self.depth_state == DEPTH_READ { self.depth } else { 0 };
         TESTED_DEPTH.set((tested, false));
@@ -2594,7 +2595,11 @@ impl State {
         // abort continuing so `prepare_for` transitions depth to `DEPTH_READ | SHADER_RESOURCE`.
         if self.depth != 0
             && self.depth_state == DEPTH_READ
-            && self.last_depth_state == DEPTH_READ
+            && if preserve_depth {
+                self.last_depth_state != (DEPTH_READ | SHADER_RESOURCE)
+            } else {
+                self.last_depth_state == DEPTH_READ
+            }
             && TESTED_DEPTH.get().1
         {
             return false;
@@ -5723,7 +5728,13 @@ impl State {
             && count.is_none()
             && matches!(kind, DRAW | INDEXED | MESH)
             && !(crate::pipeline::is_builder(self.pipeline as This) || kind == MESH && mesh_test() == 2)
-            && let Some(ok) = self.execute_indirect_data_merge(list, p, &args, arguments, len, kind)
+            && let Some(ok) = if crate::indirect::merge::inline_payload() {
+                self.execute_indirect_data_merge::<{ MAX_DATA_STRIDE as usize / size_of::<u32>() }>(
+                    list, p, &args, arguments, len, kind,
+                )
+            } else {
+                self.execute_indirect_data_merge::<0>(list, p, &args, arguments, len, kind)
+            }
         {
             return ok;
         }
@@ -5973,7 +5984,7 @@ impl State {
     /// scratch buffer (`batch::Table::place_data`) and merging consecutive
     /// compatible draws into a single multi-record `ExecuteIndirect`.
     /// Returns `None` to fall back to the standard path without side effects.
-    fn execute_indirect_data_merge(
+    fn execute_indirect_data_merge<const N: usize>(
         &mut self,
         list: &HostList,
         p: &'static HostPipeline,
@@ -5991,7 +6002,10 @@ impl State {
         if list.first_use(BATCH_USE) {
             self.batch = None;
         }
-        self.synced();
+        let preserve_depth = merge::preserve_depth();
+        if !preserve_depth {
+            self.synced();
+        }
         let (id, offset) = (args.id(), args.offset(arguments));
         let pso_raw = p.pso.as_raw() as usize;
         let title_calls = list.title_calls();
@@ -6013,7 +6027,8 @@ impl State {
                     || r.detail[merge::REBIND_VIEWS] == detail[merge::REBIND_VIEWS])
                 && let Some(b) = &self.batch
             {
-                b.scratch.as_raw() as usize == r.buffer
+                !b.wrote
+                    && b.scratch.as_raw() as usize == r.buffer
                     && b.table.next_dst() == r.next()
                     && b.table.can_place_data(id, offset, kind, ds.stride, ds.payload_dwords)
             } else {
@@ -6021,8 +6036,11 @@ impl State {
             }
         };
 
-        let mut payload = Vec::with_capacity(ds.payload_dwords as usize);
-        if can_continue && self.fill_data_payload(list, p, ds, &mut payload) {
+        let mut payload = Few::<u32, N>::default();
+        if N == 0 {
+            payload.many.reserve_exact(ds.payload_dwords as usize);
+        }
+        if can_continue && self.fill_data_payload(list, p, ds, &mut payload, preserve_depth) {
             let mut run = list.indirect_run();
             if let Some((r, Some(held))) = run.as_mut()
                 && held.data_merge
@@ -6048,6 +6066,9 @@ impl State {
 
         // Start a new data-merged run (Draw 0): flush any held execution first.
         unsettle_indirect(list);
+        if preserve_depth {
+            self.synced();
+        }
         let needs_new_batch = match &self.batch {
             Some(b) => !b.table.can_place_data(id, offset, kind, ds.stride, ds.payload_dwords),
             None => true,
@@ -6111,6 +6132,8 @@ impl State {
         Some(true)
     }
 }
+
+const MAX_DATA_STRIDE: u32 = 192;
 
 /// Cached multi-argument D3D12 command signature for `VICTORY_INDIRECT_DATA_MERGE=1`.
 struct DataSig {
@@ -6232,7 +6255,7 @@ fn build_data_signature(p: &HostPipeline, kind: u32) -> Option<DataSig> {
     let arg_words = crate::indirect::batch::words(kind)?;
     let raw_bytes = (payload_dwords + arg_words) * 4;
     let stride = (raw_bytes + 7) & !7;
-    if stride > 192 {
+    if stride > MAX_DATA_STRIDE {
         return None;
     }
     args.push(D3D12_INDIRECT_ARGUMENT_DESC {
@@ -6429,6 +6452,24 @@ impl<T: Copy + Default, const N: usize> Default for Few<T, N> {
 }
 
 impl<T: Copy, const N: usize> Few<T, N> {
+    fn clear(&mut self) {
+        self.len = 0;
+        self.many.clear();
+    }
+
+    fn extend_from_slice(&mut self, values: &[T]) {
+        if self.many.is_empty() && values.len() <= N - self.len {
+            let end = self.len + values.len();
+            self.few[self.len..end].copy_from_slice(values);
+            self.len = end;
+        } else {
+            if self.many.is_empty() {
+                self.many.extend_from_slice(&self.few[..self.len]);
+            }
+            self.many.extend_from_slice(values);
+        }
+    }
+
     fn push(&mut self, what: T) {
         if self.many.is_empty() && self.len < N {
             self.few[self.len] = what;
@@ -7024,6 +7065,25 @@ mod tests {
 #[cfg(test)]
 mod record_hash_tests {
     use super::{Few, RecordHash};
+
+    #[test]
+    fn inline_and_heap_payloads_keep_the_same_words_across_retries() {
+        fn pack<const N: usize>() -> Vec<u32> {
+            let mut words = Few::<u32, N>::default();
+            words.extend_from_slice(&[4, 5]);
+            words.push(6);
+            assert_eq!(&*words, &[4, 5, 6]);
+            words.clear();
+            words.extend_from_slice(&[7, 8, 9, 10]);
+            words.extend_from_slice(&[11, 12]);
+            words.push(13);
+            words.to_vec()
+        }
+
+        assert_eq!(pack::<0>(), vec![7, 8, 9, 10, 11, 12, 13]);
+        assert_eq!(pack::<4>(), pack::<0>());
+        assert_eq!(pack::<48>(), pack::<0>());
+    }
 
     #[test]
     fn a_few_things_are_kept_in_order_however_many() {

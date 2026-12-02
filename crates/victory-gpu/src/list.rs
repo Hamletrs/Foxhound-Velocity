@@ -912,6 +912,10 @@ pub(crate) fn ensure_state_copy(
 }
 
 #[cfg(windows)]
+pub(crate) static INDIRECT_TEXTURE_FLUSHES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(windows)]
 fn ensure_transition(
     list: &crate::host::HostList,
     transition: Option<(&'static windows::Win32::Graphics::Direct3D12::ID3D12Resource, u32)>,
@@ -919,6 +923,18 @@ fn ensure_transition(
 ) {
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
     if let Some((texture, before)) = transition {
+        // Preparing the next draw of a data-merged run can reach here before
+        // ExecuteIndirect for the preceding draws has been recorded.
+        static ORDERED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *ORDERED.get_or_init(|| {
+            std::env::var_os("VICTORY_ORDER_INDIRECT_TEXTURE_BARRIERS").is_some_and(|v| v == "1")
+        }) {
+            let before = list.data_merge_flushes();
+            list.flush_indirect();
+            if list.data_merge_flushes() != before {
+                INDIRECT_TEXTURE_FLUSHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         let state = crate::host::legal_state(texture, state);
         let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
         // SAFETY: an open list and a live texture.

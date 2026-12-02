@@ -61,6 +61,18 @@ pub(crate) fn data_merge() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_DATA_MERGE").is_some_and(|v| v == "1"))
 }
 
+/// Benchmarks the reverted depth-state change by itself.
+pub(crate) fn preserve_depth() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_PRESERVE_DEPTH").is_some_and(|v| v == "1"))
+}
+
+/// Benchmarks the reverted inline payload storage by itself.
+pub(crate) fn inline_payload() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_INLINE_PAYLOAD").is_some_and(|v| v == "1"))
+}
+
 /// Whether the P0 low-overhead attribution census is active (`VICTORY_P0_CENSUS=1`).
 pub(crate) fn p0_census() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -417,10 +429,14 @@ pub(crate) fn line(frames: f64) {
     );
     if data_merge() {
         let [runs, draws, saved] = std::array::from_fn::<f64, 3, _>(|i| DATA_MERGED[i].swap(0, Ordering::Relaxed) as f64 / frames);
+        let texture_flushes = crate::list::INDIRECT_TEXTURE_FLUSHES.swap(0, Ordering::Relaxed);
         let avg = if runs > 0.0 { draws / runs } else { 0.0 };
         tracing::info!(
             "indirect data-merge per frame (VICTORY_INDIRECT_DATA_MERGE=1): {draws:.0} draws packed into {runs:.0} ExecuteIndirect runs (avg {avg:.2}/run, {saved:.0} ExecuteIndirect calls eliminated)"
         );
+        if texture_flushes > 0 {
+            tracing::info!(texture_flushes, frames, "data-merged runs emitted before a texture barrier");
+        }
     }
     if p0_census() {
         let p = std::array::from_fn::<f64, 16, _>(|i| P0_COUNTS[i].swap(0, Ordering::Relaxed) as f64 / frames);
