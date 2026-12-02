@@ -337,3 +337,40 @@ El usuario observó menos parpadeo en personas y una ligera mejora de nitidez. T
 Se restauró el binario `dist` con PGO de `73997f4` en la ruta operativa y se verificó su SHA-256 `D92BE28DDAC9D5DF4A171773D0F576554CD7EBE2616527A47409244BB6A60B71`. Los commits `2168d24` y `c5780b9` devuelven el código operativo a esa revisión. El experimento queda disponible en Git y en `target/indirect-depth-package`. La restauración no requirió reconstruir, borrar cachés ni tocar el ejecutable del juego.
 
 La causa de los colores sigue abierta. Los registros solo cuentan texturas en espera y accesos a regiones sin mapear de forma agregada. Para aislarla, probar el cambio de profundidad y el de empaquetado por separado, con el mismo guardado, configuración y recorrido. Si reaparece el defecto, correlacionar el descriptor visible con su textura, el momento de la copia y la finalización de los envíos que aún podrían leer el descriptor anterior. Ambos perfiles mantuvieron `VICTORY_SHOW_NEW_LATER` y `VICTORY_TABLED_REREAD`. La publicación diferida del descriptor protege de fallos de página en la GPU y debe conservarse al investigar.
+
+## 13. Fidelidad, streaming y audio desde la compilación restaurada
+
+### 13.1 Picos y presión observados
+
+Ventanas de unos 30 s. El tramo inicial empieza en la primera muestra de al menos 4.000 dibujos por fotograma. El final corresponde a los últimos 30 s del registro. Son fases de cada sesión sin un recorrido sincronizado. El registro antiguo da el conteo exacto sobre 100 ms. Para 200 y 400 ms solo permite contar ventanas cuyo máximo supera el umbral. Se conservó la caché en las tres sesiones. «Inicial» se refiere al arranque y a la primera residencia de la escena en el proceso.
+
+| Pasada | Fase | Fotogramas | >100 ms | Ventanas >200 ms | Ventanas >400 ms | Máximo |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Corrección UAV, agrupación desactivada | Inicial | 419 | 79 | 2 | 2 | 510,1 ms |
+| Corrección UAV, agrupación desactivada | Final | 397 | 72 | 0 | 0 | 176,0 ms |
+| Referencia restaurada con DSP y agrupación | Inicial | 363 | 91 | 4 | 1 | 422,1 ms |
+| Referencia restaurada con DSP y agrupación | Final | 341 | 110 | 2 | 0 | 258,9 ms |
+| Profundidad y empaquetado juntos | Inicial | 375 | 86 | 1 | 1 | 621,4 ms |
+| Profundidad y empaquetado juntos | Final | 328 | 110 | 3 | 1 | 847,0 ms |
+
+En la ventana de 621,4 ms siguieron apareciendo texturas en cola (8.771) y cuatro pipelines en creación según el contador de dibujos omitidos. El presupuesto DXGI local anotado era de 7.004 MB. La cola calculó 5.855 MB frente a un umbral de 6.303 MB. El hilo `submitting` promedió 60,6 ms, con 24,2 ms en refrescos y 7,5 ms en write-watch. En esa misma ventana, 11.832 de 12.983 peticiones de refresco quedaron clasificadas como incapaces de producir una copia. Son medias de ventana. Todavía no atribuyen los 621,4 ms a una operación concreta. Los registros de la pasada anterior también muestran tirones tardíos con cero pipelines en creación, por lo que el diagnóstico debe separar disponibilidad de PSO, residencia y sincronización de memoria. La carga progresiva que observó el usuario es compatible con una cola de recursos que sigue trabajando, aunque los contadores agregados no identifican los materiales defectuosos.
+
+### 13.2 Experimentos aislados
+
+Paquete `dist` PGO separado. Todas las opciones nuevas de renderizado empiezan desactivadas. Las pasadas se ejecutan secuencialmente desde el mismo guardado y con el mismo binario experimental, caché, resolución, Series S y DLSS Balanced, con Frame Generation apagado. Separa una ventana inicial y una segunda tras repetir el recorrido, sin vaciar cachés. `-BenchmarkBinary` permite conservar el binario operativo y registra la huella probada.
+
+| Variante | Ajustes específicos | Qué comprueba |
+| --- | --- | --- |
+| Control | `VICTORY_INDIRECT_DATA_MERGE=0` | Si los defectos y picos aparecen con la agrupación de datos fuera de la ruta. |
+| Referencia experimental | `VICTORY_INDIRECT_DATA_MERGE=1` | Comportamiento de la agrupación antes de los dos cambios revertidos. |
+| Profundidad | Referencia más `VICTORY_INDIRECT_PRESERVE_DEPTH=1` | Efecto aislado de `36d3dbf`, incluido el coste de abrir grupos nuevos. |
+| Empaquetado | Referencia más `VICTORY_INDIRECT_INLINE_PAYLOAD=1` | Efecto aislado de `cb9f979`. La prueba de unidad verifica las mismas palabras con ambos almacenamientos y tras reintentos. |
+| Barrera de textura | Referencia más `VICTORY_ORDER_INDIRECT_TEXTURE_BARRIERS=1` | Emite un grupo retenido antes de grabar una transición real de textura. El log cuenta cuántos grupos se adelantaron. |
+
+En `draw.rs`, `fill_data_payload` prepara tablas de la siguiente ejecución mientras existe un `ExecuteIndirect` aún retenido. `list.rs::ensure_transition` graba directamente una barrera tras actualizar `HostList::transition_copy`. El cambio de estado aumenta la época, pero no emite el grupo por sí solo. De ese modo la barrera puede entrar antes del grupo anterior. El experimento corrige ese orden en la ruta común y puede reducir la longitud de los grupos. Falta verificar si el recorrido activa esa ruta, si cambia el parpadeo o los colores, y si hay otros caminos equivalentes en gemelos de profundidad o descriptores. Un resultado visual que persista con el control exige seguir el descriptor y la generación de su recurso hasta la copia, su publicación y la primera lectura. Esto incluye caras, edificios, iluminación de la mano con el teléfono, suelo y carrocerías. [Estados y barreras de Direct3D 12](https://learn.microsoft.com/en-us/windows/win32/direct3d12/using-resource-barriers-to-synchronize-resource-states-in-direct3d-12)
+
+### 13.3 Audio y siguiente objetivo de CPU
+
+La corrección DSP permanece activa. `VICTORY_XMA_TIMING=1` añade máximos por segundo de espera por el estado XMA, duración del trabajo de decodificación y pausa del hilo. También cuenta pasadas y pausas de al menos 8 ms. El decodificador mantiene su espera de 2 ms, prioridad y tamaño de bloque. La reproducción final pasa por XAudio2 de Windows, de modo que la telemetría XMA por sí sola no confirma una interrupción del dispositivo. El equipo ofrece el perfil `Audio` de Windows Performance Recorder para una captura diagnóstica separada, con los tiempos de la distorsión y los contadores de CPU. [Captura ETW de incidencias multimedia](https://learn.microsoft.com/en-us/windows-hardware/test/wpt/optimizing-windows-devices-for-multimedia-experiences-exercise-2)
+
+Para recuperar margen hacia 33,33 ms, el siguiente candidato de CPU es reutilizar el resultado negativo de búsquedas de memoria sucia dentro de una misma generación de escrituras, agrupando por copia y rango antes de planificar envíos. La invalidación tiene que incluir las escrituras de CPU y GPU, cambios del mapa, alias y vuelos pendientes. El experimento debe medir peticiones evitadas, bytes efectivamente copiados, tiempo del hilo `submitting`, memoria comprometida y defectos de coherencia. El ritmo de subida de texturas depende también de cuándo un descriptor puede hacerse visible. Adelantar o reordenar publicaciones requiere verificar que todas las copias necesarias hayan terminado y que ningún envío siga leyendo la versión anterior. Ninguna de estas hipótesis de rendimiento se ha promovido al binario operativo.
