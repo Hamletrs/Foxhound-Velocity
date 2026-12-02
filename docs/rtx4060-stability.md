@@ -61,3 +61,9 @@ En la primera sesión con estos ajustes, FoxHound pasó del menú a la escena 3D
 El análisis de barreras introducido en `cbb3c7b` usaba el valor de lectura de shaders (`0x80`) como valor de acceso UAV (`0x10`). Esto permitía omitir barreras necesarias al encadenar escrituras y lecturas. FoxHound usa las constantes de Direct3D 12 y conserva la barrera cuando un acceso anterior o posterior es UAV. La prueba automatizada cubre escritura a lectura, lectura a escritura y escritura a escritura, además de omitir la barrera entre dos lecturas.
 
 La corrección conserva el resto de las optimizaciones del perfil. Los avisos de shaders sin traducción para Wave32 y de texturas pendientes por presupuesto son causas independientes de posibles defectos. La comparación visual debe repetir la misma ubicación con el perfil de recuperación y comprobar rostros, edificios y sombras. [Constantes de acceso de Direct3D 12](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ne-d3d12-d3d12_barrier_access)
+
+Durante la prueba del paquete corregido, el jugador observó una reducción importante del parpadeo y una imagen más estable tras recorrer la escena. Persistieron defectos puntuales en el entorno, el rostro y la luz del pulgar al abrir el teléfono. En 59,56 segundos de ventanas completas al final del recorrido se presentaron 871 fotogramas nativos (**14,62 FPS**), 60 por encima de 100 ms y uno de 303,1 ms. Estos datos corresponden a la sesión observada. Una comparación de rendimiento requiere repetir el mismo recorrido.
+
+## Audio del DSP
+
+El DSP de radio admite buffers de entrada y salida solapados sin formar referencias incompatibles. La corrección copia la entrada a un bloque local solo en ese caso. Las cinco pruebas del DSP cubren la convolución directa, el silencio, la integración y el solapamiento total y parcial. Se conserva la ganancia previa. La distorsión de radio observada aún requiere una comparación con el mismo vehículo y emisora.

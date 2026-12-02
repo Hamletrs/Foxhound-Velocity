@@ -17,7 +17,7 @@
 //! scales its result is not known; `dsp::GAIN` makes up for it.
 
 const N: usize = 2048;
-const B: usize = 1024;
+pub(super) const B: usize = 1024;
 const TRAILER: u32 = 0xFFFF_ACE1;
 
 /// A complex radix-2 FFT of 2048 points with contiguous per-stage twiddle tables.

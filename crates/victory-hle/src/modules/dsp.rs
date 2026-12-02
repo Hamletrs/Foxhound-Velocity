@@ -243,10 +243,19 @@ pub extern "system" fn XDspSubmitCommand(
     let (stream, command) = unsafe { (&mut *stream, &*command) };
     let samples = (stream.frames * stream.channels) as usize;
     if !command.output.is_null() && !command.input.is_null() && let Some(convolver) = stream.convolver.as_mut() {
-        // SAFETY: the title's input and output buffers each hold one block of the stream.
-        let (input, output) = unsafe {
-            (std::slice::from_raw_parts(command.input, samples), std::slice::from_raw_parts_mut(command.output, samples))
+        let saved_input;
+        let input = if command.input.addr().abs_diff(command.output.addr()) < samples * size_of::<f32>() {
+            // SAFETY: a computed convolution always has one mono block of B
+            // samples. Save it before taking the mutable output slice.
+            saved_input = unsafe { command.input.cast::<[f32; convolve::B]>().read() };
+            &saved_input[..]
+        } else {
+            // SAFETY: the title supplies one input block disjoint from the output.
+            unsafe { std::slice::from_raw_parts(command.input, samples) }
         };
+        // SAFETY: the title supplies one output block. Any overlapping input
+        // has been copied into a separate local array.
+        let output = unsafe { std::slice::from_raw_parts_mut(command.output, samples) };
         convolver.process(input, output, command.gains[0] * gain());
     } else if !command.output.is_null() {
         // SAFETY: the title's output buffer holds one block of the stream.
@@ -380,6 +389,43 @@ mod tests {
             assert!((output[n] - want).abs() < 1e-4, "sample {n}: {} vs {want}", output[n]);
         }
         assert_eq!(XDspDeactivate(stream), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    #[test]
+    fn convolution_accepts_overlapping_input_and_output() {
+        let mut base = vec![0u8; 0x10_0000];
+        let mut dsp = std::ptr::null_mut();
+        assert_eq!(XDspConnectWithMaximumStreamLimit(base.as_mut_ptr().cast(), 0x10_0000, 24, 0x80, 1, &mut dsp), S_OK);
+        let ir = convolve::layout(&[0.0, 0.0, 0.5]);
+        let desc = StreamDesc {
+            kind: CONVOLUTION,
+            options: 0,
+            frames: convolve::B as u32,
+            channels: 1,
+            ir_floats: ir.len() as u32,
+            ir: ir.as_ptr(),
+        };
+        let input: Vec<f32> = (0..convolve::B).map(|i| (i % 7) as f32 / 7.0).collect();
+        for offset in [0, 5] {
+            let (mut status, mut stream) = (std::ptr::null(), std::ptr::null_mut());
+            assert_eq!(XDspActivate(dsp, &desc, &mut status, &mut stream), S_OK);
+            let mut backing = input.clone();
+            backing.resize(convolve::B + offset, 0.0);
+            let start = backing.as_mut_ptr();
+            let command = Command {
+                gains: [1.0, 1.0],
+                input: start,
+                output: start.wrapping_add(offset),
+                reserved: 0,
+            };
+            assert_eq!(XDspSubmitCommand(stream, &command, std::ptr::null_mut()), S_OK);
+            for (index, &sample) in backing[offset..].iter().enumerate().skip(2) {
+                let expected = input[index - 2] * 0.5 * gain();
+                assert!((sample - expected).abs() < 1e-4, "offset {offset}, sample {index}: {sample} vs {expected}");
+            }
+            assert_eq!(XDspDeactivate(stream), S_OK);
+        }
         assert_eq!(XDspDisconnect(dsp), S_OK);
     }
 }
