@@ -2019,7 +2019,7 @@ impl State {
         list: &HostList,
         indexed: bool,
         mesh: bool,
-        data_out: Option<(&DataSig, &mut DataPayload)>,
+        data_out: Option<(&DataSig, &mut Vec<u32>)>,
     ) -> Option<&'static HostPipeline> {
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
@@ -2126,7 +2126,7 @@ impl State {
         list: &HostList,
         p: &HostPipeline,
         compute: bool,
-        mut data_out: Option<(&DataSig, &mut DataPayload)>,
+        mut data_out: Option<(&DataSig, &mut Vec<u32>)>,
     ) -> bool {
         if !compute {
             let flushes = list.data_merge_flushes();
@@ -2504,7 +2504,7 @@ impl State {
         list: &HostList,
         p: &HostPipeline,
         ds: &DataSig,
-        out: &mut DataPayload,
+        out: &mut Vec<u32>,
     ) -> bool {
         let tested = if self.depth_state == DEPTH_READ { self.depth } else { 0 };
         TESTED_DEPTH.set((tested, false));
@@ -6024,7 +6024,7 @@ impl State {
             }
         };
 
-        let mut payload = DataPayload::default();
+        let mut payload = Vec::with_capacity(ds.payload_dwords as usize);
         if can_continue && self.fill_data_payload(list, p, ds, &mut payload) {
             let mut run = list.indirect_run();
             if let Some((r, Some(held))) = run.as_mut()
@@ -6117,10 +6117,6 @@ impl State {
         Some(true)
     }
 }
-
-const MAX_DATA_STRIDE: u32 = 192;
-// The payload is shorter than the stride, which also includes the draw arguments.
-type DataPayload = Few<u32, { MAX_DATA_STRIDE as usize / size_of::<u32>() }>;
 
 /// Cached multi-argument D3D12 command signature for `VICTORY_INDIRECT_DATA_MERGE=1`.
 struct DataSig {
@@ -6242,7 +6238,7 @@ fn build_data_signature(p: &HostPipeline, kind: u32) -> Option<DataSig> {
     let arg_words = crate::indirect::batch::words(kind)?;
     let raw_bytes = (payload_dwords + arg_words) * 4;
     let stride = (raw_bytes + 7) & !7;
-    if stride > MAX_DATA_STRIDE {
+    if stride > 192 {
         return None;
     }
     args.push(D3D12_INDIRECT_ARGUMENT_DESC {
@@ -6439,24 +6435,6 @@ impl<T: Copy + Default, const N: usize> Default for Few<T, N> {
 }
 
 impl<T: Copy, const N: usize> Few<T, N> {
-    fn clear(&mut self) {
-        self.len = 0;
-        self.many.clear();
-    }
-
-    fn extend_from_slice(&mut self, values: &[T]) {
-        if self.many.is_empty() && values.len() <= N - self.len {
-            let end = self.len + values.len();
-            self.few[self.len..end].copy_from_slice(values);
-            self.len = end;
-        } else {
-            if self.many.is_empty() {
-                self.many.extend_from_slice(&self.few[..self.len]);
-            }
-            self.many.extend_from_slice(values);
-        }
-    }
-
     fn push(&mut self, what: T) {
         if self.many.is_empty() && self.len < N {
             self.few[self.len] = what;
