@@ -9,6 +9,7 @@
 #   .\scripts\play-foxhound.ps1 -Exe ... -More @{VICTORY_AMBIENT_SPECULAR='0'}   add or override switches
 #   .\scripts\play-foxhound.ps1 -Exe ... -PrepareOnly         translate shaders and compile pipelines, do not start
 #   .\scripts\play-foxhound.ps1 -Exe ... -NoPrepare           start at once (the run compiles what is missing: stutter)
+#   .\scripts\play-foxhound.ps1 -Exe ... -Recovery            reduce startup memory on a 32 GiB PC
 #
 # Before the title starts, the launcher translates the title's shaders (a few minutes, once per build of foxhound
 # and per set of switches) and compiles every pipeline earlier runs asked for (minutes after a new build or driver,
@@ -34,6 +35,8 @@ param(
     [switch]$NoPrepare,
     # Reduce temporary memory during scene loading on Windows.
     [switch]$LowMemory,
+    # Limit in-flight work and retained allocations when loading is unstable.
+    [switch]$Recovery,
     # Archive the run's settings and log together. Diag also captures a short timeline.
     [ValidatePattern('^[a-zA-Z0-9_-]{1,48}$')][string]$BenchmarkName,
     [string]$BenchmarkBinary,
@@ -113,6 +116,7 @@ if ($CacheDir) { $env:VICTORY_CACHE_DIR = $CacheDir }
 elseif (-not $env:VICTORY_CACHE_DIR -and (Test-Path -LiteralPath 'D:\FoxhoundCache' -PathType Container)) {
     $env:VICTORY_CACHE_DIR = 'D:\FoxhoundCache'
 }
+if ($Recovery) { $LowMemory = $true }
 if ($LowMemory) {
     $settings.VICTORY_FRAME_INTERVAL_MS = '33.333'
     $settings.VICTORY_PIPELINE_WORKERS = '2'
@@ -121,6 +125,12 @@ if ($LowMemory) {
     $settings.VICTORY_WINDOW_KB = '1024'
     $settings.VICTORY_SNAPSHOT_POOL = '32'
     $settings.VICTORY_EXACT_POOL_MB = '64'
+}
+if ($Recovery) {
+    $settings.VICTORY_RELAXED_ALIAS = '0'
+    $settings.VICTORY_LATE_WAIT_LISTS = '24'
+    $settings.VICTORY_KEEP_FREED = '0'
+    $settings.VICTORY_SPLIT_PRELUDE = '0'
 }
 if ($Fps -gt 0) {
     $interval = 1000000 / $Fps
