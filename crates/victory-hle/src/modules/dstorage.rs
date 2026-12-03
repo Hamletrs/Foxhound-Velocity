@@ -1519,10 +1519,16 @@ fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
     }
 }
 
-/// The tables VIctory ships with.
+/// Loads the external BCPack table file named by `VICTORY_BCPACK_TABLES`
+/// (not shipped with this repository).
 #[cfg(not(test))]
 fn load_bcpack_tables() -> Result<Tables, String> {
-    Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
+    let path = std::env::var_os("VICTORY_BCPACK_TABLES")
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| "VICTORY_BCPACK_TABLES is not set".to_owned())?;
+    let bytes = std::fs::read(&path)
+        .map_err(|e| format!("reading VICTORY_BCPACK_TABLES ({}): {e}", path.to_string_lossy()))?;
+    Tables::parse(&bytes).map_err(|e| format!("parsing VICTORY_BCPACK_TABLES: {e}"))
 }
 
 /// Tests decode streams made against tables of their own, from this folder.

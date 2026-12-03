@@ -29,10 +29,23 @@ const ALLOWED_NAMES: &[&str] = &[
 ];
 
 /// Paths explicitly exempted, with a reason. Keep this empty if at all possible.
-const EXCEPTIONS: &[(&str, &str)] = &[(
-    "crates/victory-formats/src/bcpack-tables.bin",
-    "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
+const EXCEPTIONS: &[(&str, &str)] = &[];
+
+/// File names refused wherever they are, whatever their extension, with a
+/// reason: data that comes from the player's own setup, never from the repository.
+const REFUSED_NAMES: &[(&str, &str)] = &[(
+    "bcpack-tables",
+    "the BCPack format's table file: it is read at runtime via VICTORY_BCPACK_TABLES, never committed (docs/asset-policy.md)",
 )];
+
+/// Generic personal-path / secret prefixes that must never be committed.
+const FORBIDDEN_TEXT_PATTERNS: &[(&str, &str)] = &[
+    ("d:\\programas\\", "local game/program directory path"),
+    ("d:\\desarrollo\\", "local development workspace path"),
+    ("ghp_", "GitHub personal access token"),
+    ("github_pat_", "GitHub fine-grained access token"),
+    ("-----begin private key", "private key material"),
+];
 
 /// Signatures of formats that must never be committed.
 const FORBIDDEN_MAGIC: &[(&[u8], &str)] = &[
@@ -155,6 +168,12 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     if !allowed {
         problems.push("file type not on the allowlist".to_owned());
     }
+    let lower = name.to_ascii_lowercase();
+    for (refused, why) in REFUSED_NAMES {
+        if lower.starts_with(refused) {
+            problems.push(format!("refused by name: {why}"));
+        }
+    }
     if content.len() > MAX_FILE_SIZE {
         problems.push(format!(
             "{} bytes exceeds the {MAX_FILE_SIZE}-byte limit",
@@ -168,19 +187,51 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     }
     if content.contains(&0) {
         problems.push("binary content (NUL bytes)".to_owned());
-    } else if let Some(run) = longest_encoded_run(content)
-        && run > MAX_ENCODED_RUN
-    {
-        problems.push(format!("{run}-character hex/base64 run (embedded data?)"));
     } else {
-        let digits = longest_hex_literal_run(content);
-        if digits > MAX_ENCODED_RUN {
-            problems.push(format!(
-                "{digits} hex digits in one run of \\x/0x literals (embedded data?)"
-            ));
+        if path != "xtask/src/policy.rs"
+            && let Ok(text) = std::str::from_utf8(content)
+        {
+            let lower_text = text.to_ascii_lowercase();
+            for (pat, what) in FORBIDDEN_TEXT_PATTERNS {
+                if lower_text.contains(pat) {
+                    problems.push(format!("contains {what}"));
+                }
+            }
+            if contains_user_profile_path(&lower_text) {
+                problems.push("contains personal C:\\Users\\<name> path".to_owned());
+            }
+        }
+        if let Some(run) = longest_encoded_run(content)
+            && run > MAX_ENCODED_RUN
+        {
+            problems.push(format!("{run}-character hex/base64 run (embedded data?)"));
+        } else {
+            let digits = longest_hex_literal_run(content);
+            if digits > MAX_ENCODED_RUN {
+                problems.push(format!(
+                    "{digits} hex digits in one run of \\x/0x literals (embedded data?)"
+                ));
+            }
         }
     }
     problems
+}
+
+fn contains_user_profile_path(lower_text: &str) -> bool {
+    let mut rest = lower_text;
+    while let Some(idx) = rest.find("c:\\users\\") {
+        let after = &rest[idx + "c:\\users\\".len()..];
+        if !after.starts_with('<')
+            && !after.starts_with('%')
+            && !after.starts_with("..")
+            && !after.starts_with("public\\")
+            && !after.starts_with("default")
+        {
+            return true;
+        }
+        rest = after;
+    }
+    false
 }
 
 /// Longest run of characters that could be hex or base64 payload.
@@ -236,6 +287,20 @@ mod tests {
         assert!(check("crates/x/src/lib.rs", b"fn main() {}\n").is_empty());
         assert!(check(".gitignore", b"/target/\n").is_empty());
         assert!(check(".githooks/pre-commit", b"#!/bin/sh\n").is_empty());
+    }
+
+    #[test]
+    fn refuses_the_format_table_file_by_name() {
+        assert!(!check("crates/victory-formats/src/bcpack-tables.dat", b"x").is_empty());
+        assert!(!check("docs/BCPACK-TABLES.md", b"text").is_empty(), "whatever its extension or case");
+        assert!(check("crates/victory-formats/src/bcpack.rs", b"fn main() {}\n").is_empty());
+    }
+
+    #[test]
+    fn rejects_personal_paths_and_tokens() {
+        assert!(!check("docs/notes.md", b"C:\\Users\\alice\\AppData").is_empty());
+        assert!(check("docs/notes.md", b"C:\\Users\\<user>\\AppData").is_empty());
+        assert!(!check("docs/notes.md", b"D:\\Programas\\dump").is_empty());
     }
 
     #[test]
