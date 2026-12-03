@@ -2,6 +2,18 @@
 
 Documento técnico persistente para continuar la optimización personalizada de Foxhound (`v0.8.2` base) sin repetir investigaciones ya realizadas.
 
+> **Nota sobre hashes de commits (histórico local vs. repositorio público):**  
+> Este documento conserva en su texto los hashes abreviados del repositorio privado original de desarrollo (`7281175`..`64d1294`). Al preparar el repositorio público [`Foxhound-RTX4060-Optimized`](https://github.com/Hamletrs/Foxhound-RTX4060-Optimized) se purgó `bcpack-tables.bin` y se anonimizaron rutas locales en todo el historial, generando los hashes públicos equivalentes:
+>
+> | Hito | Hash histórico local | Hash público equivalente |
+> |---|---|---|
+> | Base upstream `v0.8.2` (`main`) | `7281175` | `36d9858` *(y adaptada para `VICTORY_BCPACK_TABLES` en `main`)* |
+> | Cierre Ronda 5 (`rtx4060-laptop`) | `dbbc362` | `82e3542` |
+> | Cierre prototipos P0–P3 (`rtx4060-arch-exp`) | `4ba8d26` | `74bca03` |
+> | Compilación jugable restaurada (`playable-73997f4`) | `73997f4` | `2d7586a` |
+> | Fix generación de descriptores (`88fa254`) | `88fa254` | `52e219e` |
+> | Cierre desarrollo pre-Ronda 2 (`backup-pre-gemini-round2`) | `64d1294` | `9241f50` |
+
 ## 1. Hardware y Entorno Objetivo
 
 - **CPU**: Intel Core i7-13620H (Raptor Lake, 6 P-cores / 12 hilos + 4 E-cores / 4 hilos = 16 hilos lógicos; AVX2, FMA, BMI2, SSE4.2, ADX, SHA, VAES, VPCLMULQDQ, GFNI, AVX-VNNI).

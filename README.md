@@ -2,13 +2,20 @@
 
 An optimization-focused fork of [foxhound](https://github.com/readmet3xt-lab/foxhound) (`v0.8.2` base, originally forked from [VIctory](https://github.com/Marvisak/VIctory)) — a native Windows compatibility layer that runs a user-supplied Xbox Series title on PC using Direct3D 12, DXIL shader translation, and HLE runtime services.
 
-This fork targets **8 GB VRAM / 32 GB RAM laptops and Ada Lovelace + Raptor Lake systems** (profiled and A/B-verified on an **NVIDIA GeForce RTX 4060 Laptop GPU** and **Intel Core i7-13620H**), focusing on architectural CPU/GPU throughput, WDDM 8 GB VRAM residency, audio DSP vectorization, descriptor/barrier correctness, and commit-memory stability.
+### At a Glance
+
+| Aspect | Summary |
+|---|---|
+| **Status** | **Experimental** — active development toward a native 30 FPS (`<= 33.33 ms`) baseline on 8 GB VRAM laptops; not yet at stable 30 FPS in heavy scenes. |
+| **Target Hardware** | **8 GB VRAM / 32 GB RAM laptops** — profiled on **NVIDIA GeForce RTX 4060 Laptop GPU** (Ada Lovelace, 8 GB GDDR6) + **Intel Core i7-13620H** (Raptor Lake, 16 threads, AVX2/VAES/FMA) on Windows 11 x64. |
+| **Performance** | **+102% native FPS** vs stock `v0.8.2` in Series X 1440p (`6.53 -> 13.19 FPS` avg in Round 3 PGO); **+12.34% (`13.34 -> 14.99 FPS`)** in Series S DLSS Performance strict A/B (`rtx4060-arch-exp` vs Round 5); **~23.14 presented FPS** with opt-in DLSS Frame Generation (`12.02` native). |
+| **Default Branch** | `codex/rtx4060-stability` (all 5 public branches compile cleanly without proprietary files; external `VICTORY_BCPACK_TABLES` required at runtime for BCPack textures). |
 
 > **Modified Derivative Work Notice (GNU GPLv3 §5):**  
-> This repository is a modified version of `readmet3xt-lab/foxhound` (`v0.8.2`, commit `7281175`), updated through December 2026 with architectural, graphics, audio, and stability optimizations. In accordance with the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)**, all modified source code in this repository is licensed under `GPL-3.0-or-later` (see [LICENSE](LICENSE)).
+> This repository is a modified version of `readmet3xt-lab/foxhound` (`v0.8.2`, upstream `7281175` / public `36d9858`), updated through December 2026 with architectural, graphics, audio, and stability optimizations. In accordance with the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)**, all modified source code in this repository is licensed under `GPL-3.0-or-later` (see [LICENSE](LICENSE)).
 
 > **Asset Policy & Legal Notice — No Game Files Included:**  
-> **This repository contains no proprietary game files, executables, shaders, textures, audio, keys, decryption tools, or screenshots.** You must supply your own legally obtained copy of the title (`game_scarlett_master.exe` Xbox Series build `v1.0.2.1`), stored outside the repository. This project is not affiliated with or endorsed by the title's developer or publisher, Microsoft/Xbox, NVIDIA, or AMD. See [docs/asset-policy.md](docs/asset-policy.md).
+> **This repository contains no proprietary game files, executables, shaders, textures, audio, keys, decryption tools, BCPack constant tables, or screenshots.** You must supply your own legally obtained copy of the title (`game_scarlett_master.exe` Xbox Series build `v1.0.2.1`) and external runtime files outside the repository. This project is not affiliated with or endorsed by the title's developer or publisher, Microsoft/Xbox, NVIDIA, or AMD. See [docs/asset-policy.md](docs/asset-policy.md).
 
 ---
 
@@ -89,9 +96,12 @@ All architectural changes were implemented incrementally with strict A/B verific
 
 ## Real-World Performance Benchmarks
 
-All controlled benchmarks below were measured on the target **RTX 4060 Laptop 8 GB + i7-13620H + 32 GB DDR4** machine with **Frame Generation OFF**, pre-warmed cache, and unmodified `game_scarlett_master.exe` (`v1.0.2.1`).
+All controlled benchmarks below were measured on the target **RTX 4060 Laptop 8 GB + i7-13620H + 32 GB DDR4** machine with **Frame Generation OFF** (unless explicitly noted), pre-warmed cache, and unmodified `game_scarlett_master.exe` (`v1.0.2.1`).
 
-### 1. Progression from Stock `v0.8.2` to Round 3 + PGO (Series X, 1440p, DLSS Balanced, FG OFF)
+> **Historical Benchmarks vs. Currently Recommended Build:**  
+> Sections **1–3** below record **historical milestone benchmarks** from earlier optimization rounds (`v0.8.2` -> Round 3 -> Round 5 -> `rtx4060-arch-exp`). Section **4** documents measurements on the **currently recommended stability/fidelity configuration** (`codex/rtx4060-stability` with `-Profile 'RTX 4060 Laptop Optimized'` and the `52e219e` descriptor-generation fix). Note that external runtime loading of BCPack tables (`VICTORY_BCPACK_TABLES`) replaces the purged built-in table file in the public repository.
+
+### 1. Historical Progression: Stock `v0.8.2` to Round 3 + PGO (Series X, 1440p, DLSS Balanced, FG OFF)
 
 | Run | Configuration | Native FPS | Mean Frame Time | Worst Frame | >100 ms Frames | Notes |
 |---|---|---:|---:|---:|---:|---|
@@ -125,10 +135,40 @@ All controlled benchmarks below were measured on the target **RTX 4060 Laptop 8 
 | Global Title UAV Barriers / Frame | 840 | **216** | **-74.2%** |
 | Top Mesh Family `fd08d25a` | 2.69 ms (`40` cmds) | **1.01 ms (`3` cmds)** | **-62.5%** |
 
-### 4. Recent Stability & Opt-In Frame Generation Measurements (Series S, DLSS Balanced)
-- **Archived Interactive Baseline (`73997f4`)**: `12.03 FPS` across the initial 4,000+ draw loading minute (`58.53 s`, `704` frames), reaching up to `13.8–14.8 FPS` in steady scenes (`4,004–4,141` draws/frame).
-- **Fidelity Candidate (`88fa254`, `RTX 4060 Laptop Optimized`, FG OFF)**: `11.22 FPS` in the initial 4,000+ draw window (`59.20 s`, `664` frames, worst `300.9 ms`, zero intervals `>400 ms`).
-- **Opt-In DLSS Frame Generation (`1ebb955`, `VICTORY_FRAMEGEN=1`)**: **12.02 native FPS -> 23.14 presented FPS** (`713` native frames + `660` generated frames = `1,373` presented frames in `59.34 s`, Streamline status `0x0`).
+### 4. Currently Recommended Configuration & Opt-In Frame Generation Trials (Series S, DLSS Balanced)
+- **Historical Playable Interactive Baseline (local `73997f4` / public `2d7586a`)**: `12.03 FPS` across the initial 4,000+ draw loading minute (`58.53 s`, `704` frames), reaching up to `13.8–14.8 FPS` in steady scenes (`4,004–4,141` draws/frame).
+- **Current Recommended Stability Candidate (`codex/rtx4060-stability`, `52e219e` [local `88fa254`], `RTX 4060 Laptop Optimized`, FG OFF)**: `11.22 FPS` in the initial 4,000+ draw window (`59.20 s`, `664` frames, worst `300.9 ms`, zero intervals `>400 ms`; note that this single un-synchronized window does not isolate per-commit deltas and still requires synchronized visual validation of the descriptor-generation fix).
+- **Opt-In DLSS Frame Generation (`c24c183` [local `1ebb955`], `VICTORY_FRAMEGEN=1`)**: **12.02 native FPS -> 23.14 presented FPS** (`713` native frames + `660` generated frames = `1,373` presented frames in `59.34 s`, Streamline status `0x0`).
+
+---
+
+## Branches, Tags & Commit Hash Correspondence
+
+To keep the public repository free of personal paths and non-GPL binary tables (`bcpack-tables.bin`), commit history was rewritten cleanly for publication.
+
+### Public Branches (All Compilable Without Proprietary Files)
+- **`codex/rtx4060-stability`** *(default)*: Latest stability, audio DSP, descriptor-generation, `RTX 4060 Laptop Optimized` profile, CI, and external `VICTORY_BCPACK_TABLES` loader.
+- **`rtx4060-gemini-round2`**: Experimental Round 2 branch starting from the latest verified stability baseline.
+- **`rtx4060-arch-exp`**: P0–P3 architectural prototypes (Bindless Root SRVs, `ExecuteIndirect` data-merge, Relaxed Format Casting, Split Preludes) + external `VICTORY_BCPACK_TABLES` adaptation.
+- **`rtx4060-laptop`**: Rounds 1–5 CPU/GPU/WDDM 8 GB optimizations + external `VICTORY_BCPACK_TABLES` adaptation.
+- **`main`**: Upstream `v0.8.2` base adapted for external `VICTORY_BCPACK_TABLES` loading.
+
+### Historical Tags (Non-Compilable Snapshots)
+The following tags are preserved as **historical reference points** from before `VICTORY_BCPACK_TABLES` externalization. Because `bcpack-tables.bin` was purged from all reachable history, these tags do **not** compile directly (`Tables::builtin()` still references `include_bytes!("bcpack-tables.bin")`):
+- `v0.2.0-pre.3`, `v0.2.0-pre.4`, `v0.2.0-pre.5`, `v0.8`, `v0.8.1`, `v0.8.2`
+- `playable-73997f4` (public `2d7586a`, local `73997f4`)
+- `backup-pre-gemini-round2` (public `9241f50`, local `64d1294`)
+
+### Key Commit Correspondence (Local Development -> Public Repository)
+
+| Milestone | Local Historical Hash | Public Anonymized Hash |
+|---|---|---|
+| Upstream `v0.8.2` base (`main`) | `7281175` | `36d9858` *(adapted on `main`)* |
+| Round 5 completion (`rtx4060-laptop`) | `dbbc362` | `82e3542` *(adapted on `rtx4060-laptop`)* |
+| P0–P3 Arch prototypes (`rtx4060-arch-exp`) | `4ba8d26` | `74bca03` *(adapted on `rtx4060-arch-exp`)* |
+| Restored playable build (`playable-73997f4`) | `73997f4` | `2d7586a` |
+| Descriptor-generation fix | `88fa254` | `52e219e` |
+| Pre-Round-2 backup (`backup-pre-gemini-round2`) | `64d1294` | `9241f50` |
 
 ---
 
