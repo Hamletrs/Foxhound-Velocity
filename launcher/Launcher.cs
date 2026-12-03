@@ -446,7 +446,11 @@ namespace Foxhound
         {
             string cardText = card.Gb > 0 ? string.Format("{0}, {1:0.#} GB", card.Name, card.Gb) : "not found";
             return new Opt[] {
-                new Opt("resolution", "Resolution", false, "1440",
+                new Opt("tuning", "Tuning profile", false, card.Gb > 0 && card.Gb < 10 ? "rtx4060" : "arch",
+                    new string[] { "rtx4060", "arch", "recovery" },
+                    new string[] { "RTX 4060 Laptop Optimized (8 GB / 32 GB safe)", "Full Arch Stack (higher FPS, more VRAM/commit)", "Low-memory Recovery (64 flight limit)" },
+                    "RTX 4060 Laptop Optimized: Series S friendly memory reserves, indirect data-merge, split preludes, guard-first threading, and VICTORY_RELAXED_ALIAS=0 for stability on 8 GB VRAM / 32 GB RAM laptops. Full Arch Stack: enables zero-copy relaxed format casting and full reserves. Low-memory Recovery: limits in-flight lists to 64 when startup commit headroom is tight."),
+                new Opt("resolution", "Resolution", false, card.Gb > 0 && card.Gb < 10 ? "1080" : "1440",
                     new string[] { "1080", "1440", "4k" },
                     new string[] { "1080p class: Series S profile (lightest)", "1440p: Series X profile (tested)", "4K: Series X profile" },
                     "The console profile the title is told it runs on, and its output size. Series S: the title's own low-resolution scene (1080p output), the lightest on the card's memory; for cards under 12 GB, with DLSS and Frame Generation as on Series X. 1440p on the Series X profile is the tested choice. 4K is the profile's stock output (scene 1440p unless DLSS sets it)."),
@@ -582,6 +586,24 @@ namespace Foxhound
         {
             Dictionary<string, string> env = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (string kv in Base) { int eq = kv.IndexOf('='); env[kv.Substring(0, eq)] = kv.Substring(eq + 1); }
+            string tuning = s.Get("tuning", card.Gb > 0 && card.Gb < 10 ? "rtx4060" : "arch");
+            if (tuning == "rtx4060" || tuning == "recovery")
+            {
+                env["VICTORY_FRAME_INTERVAL_MS"] = "33.333";
+                env["VICTORY_PIPELINE_WORKERS"] = "2";
+                env["VICTORY_BUFFERS_AHEAD"] = "0";
+                env["VICTORY_WINDOW_KB"] = "1024";
+                env["VICTORY_SNAPSHOT_POOL"] = "32";
+                env["VICTORY_EXACT_POOL_MB"] = "64";
+                env["VICTORY_RELAXED_ALIAS"] = "0";
+                if (tuning == "recovery")
+                {
+                    env["VICTORY_INDIRECT_DATA_MERGE"] = "0";
+                    env["VICTORY_LATE_WAIT_LISTS"] = "64";
+                    env["VICTORY_KEEP_FREED"] = "0";
+                    env["VICTORY_SPLIT_PRELUDE"] = "0";
+                }
+            }
             string res = s.Get("resolution", "1440");
             if (res == "1440") env["VICTORY_NATIVE_1440P"] = "1";
             string bcpackTables = Environment.GetEnvironmentVariable("VICTORY_BCPACK_TABLES");
@@ -785,6 +807,7 @@ namespace Foxhound
                 else if (height >= 2160) notes.Add("4K monitor, but under 16 GB of card memory: 1440p, scaled to the monitor.");
             }
             picks.Add(new KeyValuePair<string, string>("resolution", res));
+            if (card.Gb > 0 && card.Gb < 10) picks.Add(new KeyValuePair<string, string>("tuning", "rtx4060"));
             // DLSS: the scene's size. The processor is the limit on the tested PC, so the sharper modes cost little.
             bool usable = Settings.DlssUsable(store, card);
             int series = RtxSeries(card);
