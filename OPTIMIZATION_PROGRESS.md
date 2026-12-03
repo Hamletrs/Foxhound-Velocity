@@ -3,7 +3,7 @@
 Documento técnico persistente para continuar la optimización personalizada de Foxhound (`v0.8.2` base) sin repetir investigaciones ya realizadas.
 
 > **Nota sobre hashes de commits (histórico local vs. repositorio público):**  
-> Este documento conserva en su texto los hashes abreviados del repositorio privado original de desarrollo (`7281175`..`64d1294`). Al preparar el repositorio público [`Foxhound-RTX4060-Optimized`](https://github.com/Hamletrs/Foxhound-RTX4060-Optimized) se purgó `bcpack-tables.bin` y se anonimizaron rutas locales en todo el historial, generando los hashes públicos equivalentes:
+> Este documento conserva en su texto los hashes abreviados del repositorio privado original de desarrollo (`7281175`..`64d1294`). Al preparar el repositorio público [`Foxhound-Velocity`](https://github.com/Hamletrs/Foxhound-Velocity) (antes `Foxhound-RTX4060-Optimized`) se purgó `bcpack-tables.bin` y se anonimizaron rutas locales en todo el historial, generando los hashes públicos equivalentes:
 >
 > | Hito | Hash histórico local | Hash público equivalente |
 > |---|---|---|

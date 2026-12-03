@@ -15,7 +15,7 @@ const MAX_FILE_SIZE: usize = 640 * 1024;
 const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
-    "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh", "py", "cs",
+    "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh", "py", "cs", "svg",
 ];
 const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",
@@ -159,6 +159,26 @@ fn list_files(root: &Path, staged: bool) -> Result<Vec<String>> {
 /// All problems with one file. Pure, for testing.
 pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     let mut problems = Vec::new();
+    let is_brand_png = path.starts_with("branding/") && path.ends_with(".png");
+    let is_launcher_ico = path == "launcher/Foxhound.ico";
+    if is_brand_png {
+        if content.len() > 256 * 1024 {
+            problems.push("branding PNG exceeds 256 KiB".to_owned());
+        }
+        if !content.starts_with(b"\x89PNG\r\n\x1a\n") {
+            problems.push("branding PNG missing PNG signature".to_owned());
+        }
+        return problems;
+    }
+    if is_launcher_ico {
+        if content.len() > 64 * 1024 {
+            problems.push("launcher ICO exceeds 64 KiB".to_owned());
+        }
+        if !content.starts_with(b"\x00\x00\x01\x00") {
+            problems.push("launcher ICO missing ICO signature".to_owned());
+        }
+        return problems;
+    }
     let name = path.rsplit('/').next().unwrap_or(path);
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
     let allowed = ALLOWED_NAMES.contains(&name)

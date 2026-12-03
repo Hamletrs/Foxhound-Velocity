@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320">
+  <g transform="translate(195,160) scale(1.05)">
+  <g stroke-linecap="round">
+    <line x1="-135" y1="16" x2="-78" y2="16" stroke="#00A8FF" stroke-width="4"/>
+    <line x1="-150" y1="28" x2="-66" y2="28" stroke="#2563EB" stroke-width="3"/>
+    <line x1="78" y1="16" x2="135" y2="16" stroke="#00A8FF" stroke-width="4"/>
+    <line x1="66" y1="28" x2="150" y2="28" stroke="#2563EB" stroke-width="3"/>
+  </g>
+  <polygon points="-76,-58 -96,10 -48,-18" fill="#2563EB"/>
+  <polygon points="76,-58 96,10 48,-18" fill="#2563EB"/>
+  <polygon points="-76,-58 -48,-18 -22,-30" fill="#143A94"/>
+  <polygon points="76,-58 48,-18 22,-30" fill="#143A94"/>
+  <polygon points="-96,10 -48,-18 -14,38 -54,24" fill="#00A8FF"/>
+  <polygon points="96,10 48,-18 14,38 54,24" fill="#00A8FF"/>
+  <polygon points="-54,24 -14,38 0,58" fill="#2563EB"/>
+  <polygon points="54,24 14,38 0,58" fill="#2563EB"/>
+  <polygon points="-48,-18 0,-22 48,-18 26,20 0,38 -26,20" fill="#0F1722"/>
+  <polygon points="-22,-30 0,-22 22,-30 0,-14" fill="#00A8FF"/>
+  <polygon points="-40,-4 -14,4 -28,11" fill="#F8FAFC"/>
+  <polygon points="40,-4 14,4 28,11" fill="#F8FAFC"/>
+  <polygon points="-10,34 0,28 10,34 0,47" fill="#00A8FF"/>
+  </g>
+  <text x="385" y="142" font-family="Segoe UI, Arial, sans-serif" font-size="60" font-weight="700" fill="#F8FAFC">FOXHOUND <tspan fill="#00A8FF">VELOCITY</tspan></text>
+  <text x="390" y="188" font-family="Segoe UI, Arial, sans-serif" font-size="22" letter-spacing="2" fill="#94A3B8">PERFORMANCE. PRECISION. STABILITY.</text>
+  <line x1="390" y1="208" x2="1080" y2="208" stroke="#2563EB" stroke-width="2"/>
+</svg>

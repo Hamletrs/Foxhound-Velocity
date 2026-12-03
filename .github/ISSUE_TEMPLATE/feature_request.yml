@@ -1,0 +1,24 @@
+name: Feature / Optimization Request
+description: Propose an optimization, GPU compatibility improvement, or launcher enhancement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: Clearly describe the proposed optimization or feature.
+    validations:
+      required: true
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Technical Motivation / Bottleneck Targeted
+      description: Which CPU/GPU stage, memory path, or hardware configuration does this help?
+    validations:
+      required: true
+  - type: textarea
+    id: verification
+    attributes:
+      label: Proposed Verification Plan
+      description: How should correctness and A/B performance be validated?

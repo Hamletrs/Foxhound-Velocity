@@ -1,8 +1,12 @@
-Foxhound (pre-release)
-======================
+Foxhound Velocity (v0.1.0 — Experimental Preview)
+====================================================
 
-A compatibility layer that runs one Xbox Series title on Windows.
-No game files are included, and none will be: bring your own copy.
+Performance. Precision. Stability.
+A performance-focused fork of Foxhound / VIctory that runs one Xbox Series
+title natively on Windows. No game files or BCPack tables are included: bring
+your own legally obtained copy.
+
+Repository: https://github.com/Hamletrs/Foxhound-Velocity
 
 What you need
 -------------

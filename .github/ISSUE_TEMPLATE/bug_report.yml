@@ -1,0 +1,49 @@
+name: Bug Report
+description: Report a crash, visual artifact, audio issue, or performance regression in Foxhound Velocity
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Reminder:** Never attach proprietary game files, `bcpack-tables.bin`, shader dumps, or logs containing personal paths.
+  - type: input
+    id: version
+    attributes:
+      label: Foxhound Velocity Version / Commit
+      placeholder: "e.g. v0.1.0-preview or commit 96740c7"
+    validations:
+      required: true
+  - type: textarea
+    id: hardware
+    attributes:
+      label: Hardware & OS
+      description: GPU, VRAM, CPU, RAM, Windows version, and GPU driver version
+      placeholder: "e.g. RTX 4060 Laptop 8 GB, i7-13620H, 32 GB DDR4, Windows 11 24H2, Driver 610.88"
+    validations:
+      required: true
+  - type: dropdown
+    id: profile
+    attributes:
+      label: Tuning Profile & Upscaler
+      options:
+        - RTX 4060 Laptop Optimized (Series S, DLSS Balanced, FG OFF)
+        - Full Arch Stack
+        - Low-memory Recovery
+        - Custom / PowerShell flags
+    validations:
+      required: true
+  - type: checkboxes
+    id: external_files
+    attributes:
+      label: External Runtime Files
+      options:
+        - label: VICTORY_BCPACK_TABLES is set to an external valid file
+        - label: NVIDIA Streamline SDK is configured externally
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the issue, steps to reproduce, and whether it occurred on cold or warm cache.
+    validations:
+      required: true

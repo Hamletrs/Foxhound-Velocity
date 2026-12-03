@@ -12,7 +12,12 @@ if (-not (Test-Path $csc)) { throw "No $csc (the .NET Framework 4 compiler)." }
 $out = if ($PackageDir) { Join-Path $PackageDir 'launcher-build' } else { Join-Path $repo 'target\launcher' }
 New-Item -ItemType Directory -Force $out | Out-Null
 $exe = Join-Path $out 'Foxhound.exe'
-& $csc -nologo -target:winexe -platform:x64 -optimize+ "-out:$exe" -r:System.dll -r:System.Drawing.dll -r:System.Windows.Forms.dll (Join-Path $repo 'launcher\Launcher.cs')
+$ico = Join-Path $repo 'launcher\Foxhound.ico'
+if (Test-Path $ico) {
+    & $csc -nologo -target:winexe -platform:x64 -optimize+ "-win32icon:$ico" "-out:$exe" -r:System.dll -r:System.Drawing.dll -r:System.Windows.Forms.dll (Join-Path $repo 'launcher\Launcher.cs')
+} else {
+    & $csc -nologo -target:winexe -platform:x64 -optimize+ "-out:$exe" -r:System.dll -r:System.Drawing.dll -r:System.Windows.Forms.dll (Join-Path $repo 'launcher\Launcher.cs')
+}
 if ($LASTEXITCODE -ne 0) { throw 'the launcher did not compile' }
 "built $exe"
 if ($Package) {

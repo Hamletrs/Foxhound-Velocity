@@ -31,13 +31,13 @@ using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-[assembly: AssemblyTitle("Foxhound launcher")]
-[assembly: AssemblyProduct("Foxhound")]
-[assembly: AssemblyDescription("Settings and start for the foxhound layer")]
-[assembly: AssemblyCompany("readmet3xt-lab")]
+[assembly: AssemblyTitle("Foxhound Velocity Launcher")]
+[assembly: AssemblyProduct("Foxhound Velocity")]
+[assembly: AssemblyDescription("Performance. Precision. Stability. — Foxhound Velocity compatibility launcher")]
+[assembly: AssemblyCompany("Hamletrs / readmet3xt-lab")]
 [assembly: AssemblyCopyright("GPL-3.0-or-later")]
-[assembly: AssemblyVersion("0.8.2.0")]
-[assembly: AssemblyFileVersion("0.8.2.0")]
+[assembly: AssemblyVersion("0.1.0.0")]
+[assembly: AssemblyFileVersion("0.1.0.0")]
 
 namespace Foxhound
 {
@@ -954,12 +954,12 @@ namespace Foxhound
 
     static class Theme
     {
-        public static readonly Color Back = Color.FromArgb(24, 26, 31);
-        public static readonly Color Panel = Color.FromArgb(34, 37, 44);
-        public static readonly Color Text = Color.FromArgb(232, 234, 238);
-        public static readonly Color Dim = Color.FromArgb(160, 166, 178);
-        public static readonly Color Accent = Color.FromArgb(232, 142, 48);
-        public static readonly Color Good = Color.FromArgb(120, 200, 130);
+        public static readonly Color Back = Color.FromArgb(11, 15, 20);
+        public static readonly Color Panel = Color.FromArgb(17, 24, 34);
+        public static readonly Color Text = Color.FromArgb(248, 250, 252);
+        public static readonly Color Dim = Color.FromArgb(148, 163, 184);
+        public static readonly Color Accent = Color.FromArgb(0, 168, 255);
+        public static readonly Color Good = Color.FromArgb(56, 189, 248);
         public static readonly Font Body = Scaling.Font("Segoe UI", 9.5f);
         public static readonly Font Small = Scaling.Font("Segoe UI", 8.5f);
         public static readonly Font Head = Scaling.Font("Segoe UI Semibold", 17f);
@@ -969,9 +969,9 @@ namespace Foxhound
             Button b = new Button();
             b.Text = text;
             b.FlatStyle = FlatStyle.Flat;
-            b.FlatAppearance.BorderColor = accent ? Accent : Color.FromArgb(70, 75, 88);
+            b.FlatAppearance.BorderColor = accent ? Accent : Color.FromArgb(37, 99, 235);
             b.BackColor = accent ? Accent : Panel;
-            b.ForeColor = accent ? Color.Black : Text;
+            b.ForeColor = accent ? Color.FromArgb(11, 15, 20) : Text;
             b.Font = accent ? Scaling.Font("Segoe UI Semibold", 10.5f) : Body;
             b.Height = 34;
             return b;
@@ -1506,18 +1506,21 @@ namespace Foxhound
                     if (exe != null) { store.Set("game_exe", Path.GetFullPath(exe)); store.Save(); }
                 }
             }
-            Text = "Foxhound";
+            Text = "Foxhound Velocity — v0.1.0 (Experimental Preview)";
+            try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch (Exception) { }
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = Theme.Back;
             AutoScaleMode = AutoScaleMode.None;
             const int w = 600, x = 28;
-            Label head = Theme.Label("Foxhound", Theme.Head, Theme.Text);
-            head.Location = new Point(x, 18);
-            Label sub = Theme.Label("Runs your own copy of the title. No game files are included.", Theme.Small, Theme.Dim);
-            sub.Location = new Point(x + 2, 56);
-            int y = 88;
+            Label head = Theme.Label("FOXHOUND VELOCITY", Theme.Head, Theme.Text);
+            head.Location = new Point(x, 14);
+            Label badge = Theme.Label("v0.1.0  •  EXPERIMENTAL PREVIEW  •  Performance. Precision. Stability.", Theme.Small, Theme.Accent);
+            badge.Location = new Point(x + 2, 46);
+            Label sub = Theme.Label("Runs your own copy of the title. No game files or BCPack tables are included.", Theme.Small, Theme.Dim);
+            sub.Location = new Point(x + 2, 64);
+            int y = 92;
             gameBox = PathRow("Game folder", x, y, w, PickGame);
             y += 34;
             streamlineBox = PathRow("Streamline folder", x, y, w, PickStreamline);
@@ -1561,13 +1564,21 @@ namespace Foxhound
             quit.Click += delegate { Close(); };
             // Looks at the card, the monitor, the RAM and the processor, and sets the lists (after asking).
             Button recommend = Theme.Button("Recommended settings", false);
-            recommend.Location = new Point(x + w - 176, 22); recommend.Size = new Size(176, 30);
+            recommend.Location = new Point(x + w - 176, 14); recommend.Size = new Size(176, 28);
             recommend.Enter += delegate { panel.Hint.Text = "Checks this PC (graphics card and its memory, monitor resolution and refresh rate, RAM, processor threads, Windows' GPU scheduling) and proposes the settings for the highest frame rate that keeps the picture. Nothing changes before you agree."; };
             recommend.Click += delegate
             {
                 if (Recommended.Ask(this, store, card, false)) { panel.Fill(); status.Text = "The recommended settings are set."; }
             };
-            Controls.AddRange(new Control[] { head, sub, recommend, panel, extraLabel, extraBox, status, play, keys, shortcut, logs, quit });
+            Button releasesBtn = Theme.Button("Releases", false);
+            releasesBtn.Location = new Point(x + w - 176, 46); releasesBtn.Size = new Size(84, 26);
+            releasesBtn.Font = Theme.Small;
+            releasesBtn.Click += delegate { try { Process.Start("https://github.com/Hamletrs/Foxhound-Velocity/releases"); } catch (Exception) { } };
+            Button reportBtn = Theme.Button("Report bug", false);
+            reportBtn.Location = new Point(x + w - 88, 46); reportBtn.Size = new Size(88, 26);
+            reportBtn.Font = Theme.Small;
+            reportBtn.Click += delegate { try { Process.Start("https://github.com/Hamletrs/Foxhound-Velocity/issues/new/choose"); } catch (Exception) { } };
+            Controls.AddRange(new Control[] { head, badge, sub, recommend, releasesBtn, reportBtn, panel, extraLabel, extraBox, status, play, keys, shortcut, logs, quit });
             ClientSize = new Size(w + 2 * x, y + 62);
             AcceptButton = play;
             watch.Interval = 40;
