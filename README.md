@@ -155,12 +155,18 @@ All controlled benchmarks below were measured on the target **RTX 4060 Laptop 8 
    - **Visual Studio 2022 Build Tools** with the *Desktop development with C++* (`VCTools`) workload and a Windows 10/11 SDK
    - *.NET Framework 4* `csc.exe` (included out of the box on Windows 10/11 for `Foxhound.exe`)
 2. **Your Own Game Dump** (Xbox Series build `v1.0.2.1` containing `game_scarlett_master.exe`), kept **outside** this repository.
-3. **NVIDIA Streamline SDK (Optional, for DLSS / Reflex / Frame Generation)**:
+3. **BCPack Constant Tables (External Runtime Requirement)**:
+   BCPack texture-format constant tables (`bcpack-tables.bin`, ~78 KB) are **not** shipped in this repository. Provide your own copy outside the repository and point `VICTORY_BCPACK_TABLES` to it at runtime:
+   ```powershell
+   [Environment]::SetEnvironmentVariable('VICTORY_BCPACK_TABLES', 'C:\path\to\bcpack-tables.bin', 'User')
+   ```
+   Without `VICTORY_BCPACK_TABLES`, the project compiles and runs, but BCPack-compressed DirectStorage textures will not be decoded.
+4. **NVIDIA Streamline SDK (Optional, for DLSS / Reflex / Frame Generation)**:
    Download `streamline-sdk-v2.14.16.zip` from [NVIDIA-RTX/Streamline](https://github.com/NVIDIA-RTX/Streamline/releases), extract it **outside** the repository, and set:
    ```powershell
    [Environment]::SetEnvironmentVariable('VICTORY_STREAMLINE_DIR', 'C:\path\to\streamline-sdk-v2.14.16\bin\x64', 'User')
    ```
-4. **Local Path Config (`victory.toml`)**:
+5. **Local Path Config (`victory.toml`)**:
    Copy [victory.example.toml](victory.example.toml) to `victory.toml` (git-ignored) and set `game_dir` (and optionally `cache_dir` on a drive with >= 10 GB free):
    ```toml
    [paths]
@@ -267,5 +273,5 @@ This project stands on the work of the upstream **VIctory** and **foxhound** com
 ## License & Copyright
 
 - **License**: **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** — see [LICENSE](LICENSE) (Copyright (C) 2007 Free Software Foundation, Inc. <https://fsf.org/>; original copyright and attribution notices of `VIctory`, `foxhound`, and all contributors are preserved).
-- **Documented Upstream Exception**: `crates/victory-formats/src/bcpack-tables.bin` (~78 KB BCPack format constant tables) is excluded from GPL coverage by upstream project-owner decision as documented in [docs/asset-policy.md](docs/asset-policy.md) and enforced by `xtask/src/policy.rs`.
+- **Asset Policy**: Strictly **no exceptions** — no proprietary game files, shaders, binaries, or `bcpack-tables*` files are shipped in this repository (enforced by `cargo xtask policy` and [docs/asset-policy.md](docs/asset-policy.md)). External runtime dependencies (`VICTORY_BCPACK_TABLES`, NVIDIA Streamline SDK, and user-supplied game files) must be provided by the user outside the repository.
 - **Warranty Disclaimer**: Provided **AS IS**, without warranty of any kind, as set forth in [LICENSE](LICENSE). Nothing in this repository constitutes legal advice.
